@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ===========================================================================
-BLESSED TRADE — PIXEL 9 QUOTEX AUTOMATED TRADING SYSTEM (KIVY GUI EDITION)
+BLESSED TRADE — PIXEL 9 QUOTEX AUTOMATED TRADING SYSTEM (NATIVE ANDROID)
 ===========================================================================
 """
 
@@ -13,11 +13,15 @@ import csv
 import io
 import base64
 import threading
-import subprocess
 import traceback
 from datetime import datetime, timezone
 
-from PIL import Image
+# Для обробки зображень
+try:
+    from PIL import Image
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
 
 # Kivy GUI Інтерфейс
 import kivy
@@ -26,25 +30,11 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
-try:
-    from kivy.uix.scrollview import ScrollView  # type: ignore[import-not-found]
-except ImportError:
-    # Kivy is optional until the GUI is started; keep headless imports usable.
-    ScrollView = None
 from kivy.uix.textinput import TextInput
 from kivy.clock import Clock
+from kivy.core.window import Window
 
-# Опціональні залежності (AI Screen Watcher & Screen Capture)
-try:
-    import mss
-except ImportError:
-    mss = None
-
-try:
-    import anthropic
-except ImportError:
-    anthropic = None
-
+Window.size = (1080, 1920)
 
 # ===========================================================================
 # ГРАФІЧНИЙ БАНЕР (ASCII ART)
@@ -58,12 +48,12 @@ BANNER = r"""
  | |_) | |_| |_ _) |) | |_| |_| |   | | |  _ </ _ \| |_| | |___ 
  |__/|_|_|//|_|/    |_| |_| \_/_/   \_\/|___|
                                                                            
-               🎯 PIXEL 9 QUOTEX AUTOMATED TRADING SYSTEM
+    🎯 BLESSED TRADE — PIXEL 9 (БЕЗ ADB - НАТИВНИЙ ANDROID)
 ===========================================================================
 """
 
 # ===========================================================================
-# БЛОК 1: НАЛАШТУВАННЯ ТА КООРДИНАТИ ДЛЯ PIXEL 9
+# БЛОК 1: НАЛАШТУВАННЯ ТА КООРДИНАТИ
 # ===========================================================================
 
 DEFAULT_SETTINGS = {
@@ -72,18 +62,6 @@ DEFAULT_SETTINGS = {
     "click_cooldown_sec": 10,
     "trade_amount_usdt": 1,
     
-    # Робота БЕЗ ROOT (через Wireless ADB)
-    "use_root": False,
-    "use_adb": True,
-    "adb_host": "127.0.0.1",
-
-    # AI Screen Watcher налаштування
-    "enable_ai_watcher": False,
-    "ai_analyze_interval": 1.5,
-    "anthropic_api_key": os.environ.get("ANTHROPIC_API_KEY", ""),
-    "ai_model": "claude-sonnet-4-6",
-    "ai_prompt": "Коротко опиши тренд (UP/DOWN/SIDEWAYS) та колір свічки.",
-
     # Координати з Pointer Location для Pixel 9
     "chart_x": 470,
     "chart_y": 320,
@@ -103,7 +81,7 @@ CONFIG_FILE = os.path.expanduser("~/.blessed_trade_config.json")
 LOG_TXT_FILE = os.path.expanduser("~/blessed_trade_events.log")
 TRADES_CSV_FILE = os.path.expanduser("~/blessed_trade_trades.csv")
 
-ai_last_result = "Очікую перший аналіз..."
+ai_last_result = "Готовий до роботи..."
 ai_analyzing = False
 watcher_running = True
 bot_running = False
@@ -135,6 +113,7 @@ def log_msg(msg):
     except Exception:
         pass
 
+
 def log_trade_csv(symbol, timeframe, side, price, amount, reason):
     file_exists = os.path.exists(TRADES_CSV_FILE)
     try:
@@ -146,105 +125,65 @@ def log_trade_csv(symbol, timeframe, side, price, amount, reason):
                 datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 symbol, timeframe, side, price, amount, reason,
             ])
-    except Exception:
-        pass
-
-
-# ===========================================================================
-# БЛОК 2: SCREEN WATCHER (CLAUDE VISION + AI ANALYZER)
-# ===========================================================================
-
-def screenshot_to_base64():
-    if mss is None:
-        return None
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        raw = sct.grab(monitor)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        img.thumbnail((1280, 1280))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=70)
-        return base64.b64encode(buf.getvalue()).decode()
-
-
-def analyze_screen_ai(settings):
-    global ai_last_result, ai_analyzing
-    api_key = settings.get("anthropic_api_key")
-    if anthropic is None or not api_key:
-        ai_last_result = "Немає anthropic SDK або API ключа."
-        return
-
-    ai_analyzing = True
-    try:
-        client = anthropic.Anthropic(api_key=api_key)
-        b64 = screenshot_to_base64()
-        if not b64:
-            return
-        response = client.messages.create(
-            model=settings.get("ai_model", "claude-sonnet-4-6"),
-            max_tokens=300,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": b64,
-                    }},
-                    {"type": "text", "text": settings.get("ai_prompt")},
-                ],
-            }],
-        )
-        text = "".join(b.text for b in response.content if hasattr(b, "text"))
-        ai_last_result = text.strip()
-        log_msg(f"[Аналіз екрана AI]: {ai_last_result}")
     except Exception as e:
-        ai_last_result = f"Помилка аналізу: {e}"
-    finally:
-        ai_analyzing = False
-
-
-def analyze_ai_loop(settings):
-    interval = settings.get("ai_analyze_interval", 1.5)
-    while watcher_running:
-        analyze_screen_ai(settings)
-        waited = 0.0
-        while watcher_running and waited < interval:
-            time.sleep(0.1)
-            waited += 0.1
+        log_msg(f"Помилка запису CSV: {e}")
 
 
 # ===========================================================================
-# БЛОК 3: РОБОТА З ЕКРАНОМ ТА ТАПАМИ ЧЕРЕЗ ADB (БЕЗ ROOT)
+# БЛОК 2: ДОТИК ТА НАТИСКАННЯ БЕЗ ADB (SHELL КОМАНДИ)
 # ===========================================================================
 
-def get_pixel_color_fast(x, y):
-    """Швидкий знімок екрана через ADB без Root-прав"""
+def tap_screen_shell(x, y):
+    """Натиснення екрана через shell 'input tap' команду"""
     try:
-        subprocess.run(
-            ["adb", "shell", "screencap", "-p", "/sdcard/screen.png"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
-        )
-        subprocess.run(
-            ["adb", "pull", "/sdcard/screen.png", "./screen.png"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
-        )
-        if os.path.exists("screen.png"):
-            img = Image.open("screen.png")
+        os.system(f"input tap {x} {y}")
+        log_msg(f"✅ Дотик: ({x}, {y})")
+        return True
+    except Exception as e:
+        log_msg(f"❌ Помилка дотику: {e}")
+        return False
+
+
+def tap_screen(x, y, settings=None):
+    """Натиснення екрана - просто використовує shell команду"""
+    tap_screen_shell(x, y)
+
+
+# ===========================================================================
+# БЛОК 3: ЗНІМОК ЕКРАНА БЕЗ ADB (SCREENCAP)
+# ===========================================================================
+
+def get_pixel_color_native(x, y):
+    """Отримати колір пікселя без ADB - прямо на телефоні"""
+    try:
+        if not PIL_AVAILABLE:
+            log_msg("⚠️ PIL недоступна для анализу кольорів")
+            return (0, 0, 0)
+        
+        # Використовуємо screencap прямо на Android
+        os.system("screencap -p /sdcard/DCIM/temp_screen.png")
+        time.sleep(0.2)
+        
+        if os.path.exists("/sdcard/DCIM/temp_screen.png"):
+            img = Image.open("/sdcard/DCIM/temp_screen.png")
             color = img.getpixel((x, y))[:3]
-            os.remove("screen.png")
+            os.remove("/sdcard/DCIM/temp_screen.png")
             return color
+        
+        return (0, 0, 0)
     except Exception as e:
-        log_msg(f"Помилка зчитування екрана ADB: {e}")
-    return (0, 0, 0)
+        log_msg(f"⚠️ Помилка зчитування пікселя: {e}")
+        return (0, 0, 0)
 
 
 def analyze_live_screen_color(chart_x, chart_y):
     """
     Аналізує колір пікселя свічки.
-    Повертає КОРТЕЖ з 2 елементів: (STATUS, (R, G, B))
+    Повертає КОРТЕЖ: (STATUS, (R, G, B))
     """
-    r, g, b = get_pixel_color_fast(chart_x, chart_y)
+    r, g, b = get_pixel_color_native(chart_x, chart_y)
+    
+    log_msg(f"📊 Пікселі: R={r}, G={g}, B={b}")
     
     # Ігноруємо темно-синє / чорне тло Quotex
     if r < 40 and g < 40 and b < 50:
@@ -261,68 +200,8 @@ def analyze_live_screen_color(chart_x, chart_y):
     return "NEUTRAL", (r, g, b)
 
 
-def tap_screen(x, y, settings):
-    """Відправляє клік через ADB без Root"""
-    if settings.get("use_adb"):
-        os.system(f"adb shell input tap {x} {y}")
-    elif settings.get("use_root"):
-        os.system(f"su -c 'input tap {x} {y}'")
-    else:
-        os.system(f"input tap {x} {y}")
-
-
 # ===========================================================================
-# БЛОК 4: АНАЛІЗ ПАТЕРНІВ ТА МАТЕМАТИКА СВІЧОК (МОЛОТ / SUPPORT / ATR)
-# ===========================================================================
-
-def get_candle_color(candle):
-    ts, open_p, high_p, low_p, close_p, vol = candle
-    return "GREEN" if close_p >= open_p else "RED"
-
-
-def is_hammer(candle):
-    ts, o, h, l, c, v = candle
-    body = abs(c - o)
-    full_range = h - l
-    if full_range == 0:
-        return False
-    upper_wick = h - max(o, c)
-    lower_wick = min(o, c) - l
-    if body == 0:
-        body = full_range * 0.001
-    is_long_lower_wick = lower_wick >= 2 * body
-    is_small_upper_wick = upper_wick <= body * 0.5
-    is_small_body = body <= full_range * 0.35
-    return is_long_lower_wick and is_small_upper_wick and is_small_body
-
-
-def is_at_support(candle, history, lookback, tolerance_pct):
-    if len(history) < lookback:
-        return False
-    recent = history[-lookback:]
-    recent_low = min(c[3] for c in recent)
-    current_low = candle[3]
-    if recent_low == 0:
-        return False
-    diff_pct = abs(current_low - recent_low) / recent_low * 100
-    return diff_pct <= tolerance_pct
-
-
-def calc_atr(history, period):
-    if len(history) < period + 1:
-        return None
-    trs = []
-    for i in range(1, len(history)):
-        h = history[i][2]
-        l = history[i][3]
-        prev_close = history[i - 1][4]
-        tr = max(h - l, abs(h - prev_close), abs(l - prev_close))
-        trs.append(tr)
-    return sum(trs[-period:]) / period
-
-
-# ===========================================================================
-# БЛОК 5: КЕРУВАННЯ РИЗИКОМ (RISK MANAGER & CIRCUIT BREAKER)
+# БЛОК 4: КЕРУВАННЯ РИЗИКОМ
 # ===========================================================================
 
 class RiskManager:
@@ -369,26 +248,14 @@ class RiskManager:
             return pnl
         return 0.0
 
-    def check_stop_take(self, symbol, current_price):
-        pos = self.positions.get(symbol)
-        if not pos:
-            return None
-        entry = pos["entry_price"]
-        change_pct = (current_price - entry) / entry * 100
-        if change_pct <= -abs(self.settings["stop_loss_pct"]):
-            return "SL"
-        if change_pct >= self.settings["take_profit_pct"]:
-            return "TP"
-        return None
-
 
 # ===========================================================================
-# БЛОК 6: ГОЛОВНИЙ ЦИКЛ ТРЕЙДИНГУ
+# БЛОК 5: ГОЛОВНИЙ ЦИКЛ ТРЕЙДИНГУ
 # ===========================================================================
 
 def bot_trading_loop(settings):
     global bot_running
-    log_msg("🚀 Трейдинг-бот запущено у фоновому режимі!")
+    log_msg("🚀 Трейдинг-бот запущено БЕЗ ADB!")
     risk_mgr = RiskManager(settings)
     last_click_time = 0
 
@@ -409,30 +276,31 @@ def bot_trading_loop(settings):
 
             if now - last_click_time >= cooldown:
                 if status == "GREEN":
-                    log_msg(f"🟢 Сигнал ВГОРА! Колір пікселя: {color}. Натискаю зелену кнопку...")
-                    tap_screen(settings["green_btn_x"], settings["green_btn_y"], settings)
-                    log_trade_csv(settings["symbols"][0], "1m", "UP", 0.0, settings["trade_amount_usdt"], "Green candle pixel")
+                    log_msg(f"🟢 Сигнал ВГОРА! Натискаю зелену кнопку...")
+                    tap_screen(settings["green_btn_x"], settings["green_btn_y"])
+                    log_trade_csv(settings["symbols"][0], "1m", "UP", 0.0, settings["trade_amount_usdt"], "Green candle")
                     risk_mgr.register_entry(settings["symbols"][0], 0.0, settings["trade_amount_usdt"])
                     last_click_time = now
 
                 elif status == "RED":
-                    log_msg(f"🔴 Сигнал ВНИЗ! Колір пікселя: {color}. Натискаю червону кнопку...")
-                    tap_screen(settings["red_btn_x"], settings["red_btn_y"], settings)
-                    log_trade_csv(settings["symbols"][0], "1m", "DOWN", 0.0, settings["trade_amount_usdt"], "Red candle pixel")
+                    log_msg(f"🔴 Сигнал ВНИЗ! Натискаю червону кнопку...")
+                    tap_screen(settings["red_btn_x"], settings["red_btn_y"])
+                    log_trade_csv(settings["symbols"][0], "1m", "DOWN", 0.0, settings["trade_amount_usdt"], "Red candle")
                     risk_mgr.register_entry(settings["symbols"][0], 0.0, settings["trade_amount_usdt"])
                     last_click_time = now
 
             time.sleep(settings.get("poll_interval_sec", 1))
 
         except Exception as e:
-            log_msg(f"Помилка в циклі: {e}")
+            log_msg(f"❌ Помилка в циклі: {e}")
+            traceback.print_exc()
             time.sleep(2)
 
     log_msg("🛑 Трейдинг-бот зупинено.")
 
 
 # ===========================================================================
-# БЛОК 7: KIVY GRAPHICAL INTERFACE (GUI)
+# БЛОК 6: KIVY GUI
 # ===========================================================================
 
 class MainUI(BoxLayout):
@@ -444,30 +312,30 @@ class MainUI(BoxLayout):
 
         self.settings = load_settings()
 
-        # ASCII Банер в лог при запуску
+        # ASCII Банер
         for line in BANNER.split('\n'):
             if line.strip():
                 log_msg(line)
 
-        # Заголовок додатка
+        # Заголовок
         self.add_widget(Label(
-            text="🎯 BLESSED TRADE — PIXEL 9", 
+            text="🎯 BLESSED TRADE — БЕЗ ADB", 
             font_size='22sp', 
             size_hint_y=None, 
             height=40,
             bold=True
         ))
 
-        # Статус системи
+        # Статус
         self.status_label = Label(
-            text="Статус: ГОТОВИЙ ДО ЗАКЛЮЧЕННЯ УГОД", 
+            text="Статус: ГОТОВИЙ", 
             font_size='15sp', 
             size_hint_y=None, 
             height=30
         )
         self.add_widget(self.status_label)
 
-        # Панель кнопок Керування
+        # Кнопки
         btn_layout = GridLayout(cols=2, spacing=10, size_hint_y=None, height=60)
         
         self.btn_start = Button(text="ЗАПУСТИТИ", background_color=(0, 0.8, 0.2, 1), bold=True)
@@ -480,43 +348,51 @@ class MainUI(BoxLayout):
 
         self.add_widget(btn_layout)
 
-        # Консоль виводу логів в реальному часі
-        self.add_widget(Label(text="Консоль подій та сигналів:", size_hint_y=None, height=20, halign='left'))
+        # Тестова кнопка
+        self.btn_test = Button(text="🧪 ТЕСТ ДОТИКУ", background_color=(0.2, 0.2, 0.9, 1), bold=True, size_hint_y=None, height=50)
+        self.btn_test.bind(on_press=self.test_tap)
+        self.add_widget(self.btn_test)
+
+        # Консоль логів
+        self.add_widget(Label(text="Логи:", size_hint_y=None, height=20))
         self.log_input = TextInput(readonly=True, multiline=True, font_size='11sp')
         self.add_widget(self.log_input)
 
+        # Таймер оновлення
+        Clock.schedule_interval(self.update_log_display, 0.5)
+
     def start_bot(self, instance):
         global bot_running
-        bot_running = True
-        self.status_label.text = "Статус: БОТ АКТИВНИЙ 🟢"
-        log_msg("✅ Бот запущено!")
-        
-        # Запуск торгівельного циклу в окремому потоку
-        trading_thread = threading.Thread(target=bot_trading_loop, args=(self.settings,), daemon=True)
-        trading_thread.start()
+        if not bot_running:
+            bot_running = True
+            self.status_label.text = "Статус: БОТ АКТИВНИЙ 🟢"
+            log_msg("✅ Бот запущено!")
+            
+            threading.Thread(target=bot_trading_loop, args=(self.settings,), daemon=True).start()
 
     def stop_bot(self, instance):
         global bot_running
         bot_running = False
-        self.status_label.text = "Статус: БОТ ЗУПИНЕН 🛑"
+        self.status_label.text = "Статус: ЗУПИНЕНО 🛑"
         log_msg("❌ Бот зупинено!")
 
+    def test_tap(self, instance):
+        """Тестове натискання"""
+        log_msg("🧪 Тест: натискаю зелену кнопку...")
+        tap_screen(self.settings["green_btn_x"], self.settings["green_btn_y"])
+
     def update_log_display(self, dt):
-        """Оновлює дисплей логу кожні 0.5 сек"""
         self.log_input.text = "\n".join(gui_log_buffer)
-        self.log_input.cursor = (0, len(gui_log_buffer))
 
 
 class BlessedTradeApp(App):
     def build(self):
-        self.title = "🎯 BLESSED TRADE — PIXEL 9 QUOTEX BOT"
-        main_ui = MainUI()
-        
-        # Оновлюємо логи кожні 0.5 сек
-        Clock.schedule_interval(main_ui.update_log_display, 0.5)
-        
-        return main_ui
+        self.title = "🎯 BLESSED TRADE — БЕЗ ADB"
+        return MainUI()
 
 
 if __name__ == '__main__':
+    log_msg("📱 Запуск на Pixel 9 БЕЗ ADB...")
+    log_msg(f"PIL доступна: {PIL_AVAILABLE}")
+    
     BlessedTradeApp().run()
