@@ -213,7 +213,8 @@ def analyze_ai_loop(settings):
             time.sleep(0.1)
             waited += 0.1
 
-            # ===========================================================================
+
+# ===========================================================================
 # БЛОК 3: РОБОТА З ЕКРАНОМ ТА ТАПАМИ ЧЕРЕЗ ADB (БЕЗ ROOT)
 # ===========================================================================
 
@@ -327,7 +328,7 @@ def calc_atr(history, period):
 class RiskManager:
     """Відстежує відкриті позиції та денні ліміти."""
 
-    def init(self, settings):
+    def __init__(self, settings):
         self.settings = settings
         self.positions = {}
         self.trades_today = 0
@@ -335,12 +336,12 @@ class RiskManager:
         self.day = datetime.now(timezone.utc).date()
 
     def _reset_if_new_day(self):
-         today = datetime.now(timezone.utc).date()
-         if   today != self.day:
-             self.day = today
-             self.trades_today = 0
-             self.pnl_today = 0.0
-             log_msg("🔄 Новий торговий день — лічильники скинуто.")
+        today = datetime.now(timezone.utc).date()
+        if today != self.day:
+            self.day = today
+            self.trades_today = 0
+            self.pnl_today = 0.0
+            log_msg("🔄 Новий торговий день — лічильники скинуто.")
 
     def circuit_breaker_tripped(self):
         self._reset_if_new_day()
@@ -379,7 +380,9 @@ class RiskManager:
         if change_pct >= self.settings["take_profit_pct"]:
             return "TP"
         return None
- # ===========================================================================
+
+
+# ===========================================================================
 # БЛОК 6: ГОЛОВНИЙ ЦИКЛ ТРЕЙДИНГУ
 # ===========================================================================
 
@@ -433,8 +436,8 @@ def bot_trading_loop(settings):
 # ===========================================================================
 
 class MainUI(BoxLayout):
-    def init(self, **kwargs):
-        super().init(**kwargs)
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         self.orientation = 'vertical'
         self.padding = 15
         self.spacing = 10
@@ -481,3 +484,39 @@ class MainUI(BoxLayout):
         self.add_widget(Label(text="Консоль подій та сигналів:", size_hint_y=None, height=20, halign='left'))
         self.log_input = TextInput(readonly=True, multiline=True, font_size='11sp')
         self.add_widget(self.log_input)
+
+    def start_bot(self, instance):
+        global bot_running
+        bot_running = True
+        self.status_label.text = "Статус: БОТ АКТИВНИЙ 🟢"
+        log_msg("✅ Бот запущено!")
+        
+        # Запуск торгівельного циклу в окремому потоку
+        trading_thread = threading.Thread(target=bot_trading_loop, args=(self.settings,), daemon=True)
+        trading_thread.start()
+
+    def stop_bot(self, instance):
+        global bot_running
+        bot_running = False
+        self.status_label.text = "Статус: БОТ ЗУПИНЕН 🛑"
+        log_msg("❌ Бот зупинено!")
+
+    def update_log_display(self, dt):
+        """Оновлює дисплей логу кожні 0.5 сек"""
+        self.log_input.text = "\n".join(gui_log_buffer)
+        self.log_input.cursor = (0, len(gui_log_buffer))
+
+
+class BlessedTradeApp(App):
+    def build(self):
+        self.title = "🎯 BLESSED TRADE — PIXEL 9 QUOTEX BOT"
+        main_ui = MainUI()
+        
+        # Оновлюємо логи кожні 0.5 сек
+        Clock.schedule_interval(main_ui.update_log_display, 0.5)
+        
+        return main_ui
+
+
+if __name__ == '__main__':
+    BlessedTradeApp().run()
