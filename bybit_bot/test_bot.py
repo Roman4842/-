@@ -434,3 +434,18 @@ def test_margin_sizing_like_bybit_slider():
     assert a["action"] == "enter" and a["qty"] * a["price"] == pytest.approx(100 * 0.10 * 25, rel=0.01)
     # стоп має бути ближче за ліквідацію (100/250 = 40% від ціни)
     assert (a["price"] - a["stop"]) / a["price"] < 0.40
+
+
+def test_heat_cap_limits_total_risk_like_turtles():
+    class C(FakeClient):
+        def available_usdt(self): return 100.0
+        def equity_usdt(self): return 100.0
+    fc = C(make_df(BREAKOUT))
+    p = Params(**{**P.to_dict(), "max_leverage": 25})
+    free = Bot(fc, symbols=["BTCUSDT"], params=p, dry_run=True, state_file=None,
+               sizing="margin", margin_pct=0.5).step()[0]
+    capped = Bot(fc, symbols=["BTCUSDT"], params=p, dry_run=True, state_file=None,
+                 sizing="margin", margin_pct=0.5, max_heat=0.05).step()[0]
+    eq = fc.equity_usdt()
+    assert capped["qty"] < free["qty"]
+    assert capped["qty"] * (capped["price"] - capped["stop"]) <= 0.05 * eq * 1.03  # +округлення стопу до тіку

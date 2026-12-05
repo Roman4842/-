@@ -177,3 +177,126 @@ if __name__ == "__main__":
         same = sum(x == y for x, y in zip(a, b))
         print(f"{sym}: угод бектест {len(a)}, бот {len(b)}, збіглось {same}; "
               f"капітал бектест {bt.equity.iloc[-1]:.2f}, бот {list(ex.equity_curve.values())[-1]:.2f}")
+
+
+# ---------------------------------------------------------------------------
+# Суворіший симулятор за правилами Bybit (USDT-перпетуали, cross margin, VIP0)
+# ---------------------------------------------------------------------------
+# Підтримувальна маржа першого рівня ліміту ризику (малі позиції): BTC/ETH 0.5%, інші 1%.
+BYBIT_MMR = {"BTCUSDT": 0.005, "ETHUSDT": 0.005}
+BYBIT_MMR_DEFAULT = 0.01
+
+
+class BybitSim(SimExchange):
+    """Те саме, що SimExchange, плюс правила Bybit, які зазвичай з'їдають прибуток:
+      * MMR по монеті (BTC/ETH 0.5%, решта 1%) і резерв комісії на закриття в ліквідації;
+      * вартість ордера = початкова маржа + комісія відкриття + комісія закриття (як рахує Bybit);
+      * якщо ліквідаційна ціна ближча за стоп — спершу ліквідація (стоп уже не врятує);
+      * стоп-лос виконується ринковим ордером із додатковим прослизанням stop_slip;
+      * лімітний вхід виконується як maker лише в частині випадків (maker_fill), решта — taker.
+    """
+
+    def __init__(self, *a, stop_slip: float = 0.001, maker_fill: float = 0.5, **kw):
+        kw.setdefault("maker_entry", False)
+        super().__init__(*a, **kw)
+        self.stop_slip, self.maker_fill = stop_slip, maker_fill
+        self._n_entries = 0
+
+    def _mmr(self, s):
+        return BYBIT_MMR.get(s, BYBIT_MMR_DEFAULT)
+
+    def _maint(self, s, px):
+        p = self.pos[s]
+        return p["size"] * px * (self._mmr(s) + self.fee)   # MM + комісія на закриття
+
+    def market_order(self, symbol, side, qty, stop_loss=None, reduce_only=False):
+        if not reduce_only:
+            px = self._last_close(symbol)
+            cost = qty * px * (1 / self.lev.get(symbol, 1.0) + 2 * self.fee)
+            used = sum(p["size"] * self._last_close(s) * (1 / self.lev.get(s, 1.0) + self.fee)
+                       for s, p in self.pos.items() if p["side"])
+            used += sum(q * self._last_close(s_) * (1 / self.lev.get(s_, 1.0) + 2 * self.fee)
+                        for (s_, sd, q, sl, ro) in self.orders if not ro)
+            if used + cost > self.equity_usdt():
+                from bybit_client import BybitError
+                raise BybitError(110007, "ab not enough for new order")
+        return super().market_order(symbol, side, qty, stop_loss, reduce_only)
+
+    def _close(self, s, px_raw, t, reason):
+        if reason == "stop":   # стоп-маркет у швидкому русі
+            px_raw *= (1 - self.stop_slip * self.pos[s]["side"])
+        super()._close(s, px_raw, t, reason)
+
+    def _liquidate_all(self, t):
+        self.liquidated = True
+        for s in [x for x, p in self.pos.items() if p["side"]]:
+            tr = self.open_tr.pop(s); tr.exit_time, tr.reason = t, "LIQUIDATION"; self.trades.append(tr)
+            self.pos[s] = {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
+        self.cash = 0.0
+
+    def advance(self, t):
+        self.t = t
+        orders, self.orders = self.orders, []
+        rows = {s: d.loc[t] for s, d in self.data.items() if t in d.index}
+        # 1) виконання ордерів на відкритті
+        for sym, row in rows.items():
+            o = row["open"]
+            for (_, side, qty, sl, ro) in [x for x in orders if x[0] == sym]:
+                p = self.pos[sym]
+                if ro:
+                    if p["side"] == -side:
+                        super()._close(sym, o, t, "exit_channel")
+                elif p["side"] == 0:
+                    self._n_entries += 1
+                    maker = self.maker_fill > 0 and (self._n_entries % round(1 / self.maker_fill) == 0)
+                    px = o if maker else o * (1 + self.slip * side)
+                    fee = qty * px * (self.maker_fee if maker else self.fee)
+                    self.cash -= fee
+                    self.pos[sym] = {"side": side, "size": qty, "stop": sl, "entry": px}
+                    self.open_tr[sym] = Trade(side, t, px, qty, pnl=-fee)
+        # 2) ліквідація чи стоп — що ближче (cross: решта позицій по відкриттю)
+        openp = [s for s, p in self.pos.items() if p["side"] and s in rows]
+        for s in openp:
+            p = self.pos[s]
+            if not p["side"]:
+                continue
+            others = sum(q["side"] * q["size"] * (rows[x]["open"] if x in rows else self._last_close(x)) - q["side"] * q["size"] * q["entry"]
+                         for x, q in self.pos.items() if q["side"] and x != s)
+            others_mm = sum(self._maint(x, rows[x]["open"] if x in rows else self._last_close(x))
+                            for x, q in self.pos.items() if q["side"] and x != s)
+            # cash + others + side*size*(L-entry) = size*L*(mmr+fee) + others_mm  →  L
+            k = p["size"] * (self._mmr(s) + self.fee)
+            num = others_mm - self.cash - others + p["side"] * p["size"] * p["entry"]
+            den = p["side"] * p["size"] - k
+            liq = num / den if den != 0 else None
+            lo, hi = rows[s]["low"], rows[s]["high"]
+            hit_liq = liq is not None and liq > 0 and ((p["side"] > 0 and lo <= liq) or (p["side"] < 0 and hi >= liq))
+            st = p["stop"]
+            stop_first = st is not None and ((p["side"] > 0 and st >= (liq or 0)) or (p["side"] < 0 and (liq is None or st <= liq)))
+            if hit_liq and not stop_first:
+                self._liquidate_all(t)
+                break
+        # 3) стопи і фандинг
+        for sym, row in rows.items():
+            o, h, l, c = row["open"], row["high"], row["low"], row["close"]
+            p = self.pos[sym]
+            if p["side"] and p["stop"] is not None:
+                if p["side"] > 0 and l <= p["stop"]:
+                    self._close(sym, min(o, p["stop"]), t, "stop")
+                elif p["side"] < 0 and h >= p["stop"]:
+                    self._close(sym, max(o, p["stop"]), t, "stop")
+            p = self.pos[sym]
+            if p["side"]:
+                f = p["size"] * c * self.funding
+                self.cash -= f
+                self.open_tr[sym].pnl -= f
+        # 4) найгірший момент свічки для всіх позицій разом
+        openp = [s for s, p in self.pos.items() if p["side"] and s in rows]
+        if openp:
+            worst = {s: rows[s]["low"] if self.pos[s]["side"] > 0 else rows[s]["high"] for s in openp}
+            w_eq = self.cash + sum(self.pos[s]["side"] * self.pos[s]["size"] * (worst[s] - self.pos[s]["entry"]) for s in openp)
+            if w_eq <= sum(self._maint(s, worst[s]) for s in openp):
+                self._liquidate_all(t)
+        if self.equity_usdt() <= 0:
+            self._liquidate_all(t)
+        self.equity_curve[t] = self.equity_usdt()

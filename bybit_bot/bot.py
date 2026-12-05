@@ -52,7 +52,7 @@ class Bot:
                  state_file: str | None = "bot_state.json", notifier=None,
                  allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
                  mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
-                 sizing: str = "risk", margin_pct: float = 0.10):
+                 sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -63,6 +63,8 @@ class Bot:
         self._equity = 0.0
         self._open_risk = 0.0
         self.sizing = sizing                  # "risk" (ризик до стопу) | "margin" (як повзунок Bybit)
+        # «теплова» межа черепах: сумарний ризик усіх позицій до стопів ≤ max_heat × капітал (0 = вимк.)
+        self.max_heat = max_heat
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
@@ -129,7 +131,7 @@ class Bot:
                       opinions={o.agent: {"value": o.value, "note": o.note} for o in ops})
         # сумарний ризик відкритих позицій (до їхніх стопів) — для ліміту на мінімальні ордери
         self._open_risk = 0.0
-        if self.allow_min_order:
+        if self.allow_min_order or self.max_heat:
             for s in self.symbols:
                 try:
                     ps = self.c.position(s)
@@ -262,6 +264,14 @@ class Bot:
             else:
                 return self._act("skip_small", symbol=sym, qty=qty, min_qty=min_q,
                                  notional=round(qty * price, 2))
+        if self.max_heat > 0 and note is None:
+            room = self.max_heat * self._equity - self._open_risk
+            if qty * stop_dist > room:
+                qty = round_step(max(room, 0.0) / stop_dist, inst["qty_step"])
+                if qty < min_q:
+                    return self._act("skip_heat", symbol=sym, side=sig, open_risk=round(self._open_risk, 2))
+                note = "heat_cap"
+            self._open_risk += qty * stop_dist
         stop = round_step(price - sig * stop_dist, inst["tick"])
         if not self.dry:
             self.c.set_leverage(sym, self.p.max_leverage)
@@ -404,6 +414,8 @@ def main():
               coordinator=build_coordinator(), mode=os.environ.get("BOT_MODE", "breakout"),
               sizing="margin" if os.environ.get("BOT_MARGIN_PCT") else "risk",
               margin_pct=float(os.environ.get("BOT_MARGIN_PCT", "10")) / 100,
+              # у режимі повзунка ліміт 20% обов'язковий за замовчуванням: без нього 11 монет × 25x = ліквідація
+              max_heat=float(os.environ.get("BOT_MAX_HEAT", "20" if os.environ.get("BOT_MARGIN_PCT") else "0")) / 100,
               always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")))
     if bot.sizing == "margin":
         lev = params.max_leverage
