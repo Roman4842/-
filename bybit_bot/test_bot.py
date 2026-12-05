@@ -531,3 +531,22 @@ def test_volume_mode_enters_on_volume_breakout_and_exits_by_time():
     b.state["entry_bar"]["BTCUSDT"] = str(idx[-1] - pd.Timedelta(hours=119))
     a2 = b.step()[0]
     assert a2["action"] == "exit" and a2["reason"] == "time"
+
+
+def test_volume_mode_skips_weak_breakout():
+    import numpy as np
+    import pandas as pd
+    n = 200
+    idx = pd.date_range("2026-01-01", periods=n, freq="h")
+    close = np.linspace(100, 110, n); close[-1] = 110.6          # ледь вище каналу, маленьке тіло
+    vol = np.ones(n); vol[-1] = 10
+    h = pd.DataFrame({"open": close - 0.1, "high": close + 0.2, "low": close - 0.3, "close": close, "volume": vol}, index=idx)
+    d = pd.DataFrame({"open": 1, "high": 1, "low": 1, "close": np.linspace(50, 110, 150), "volume": 1},
+                     index=pd.date_range("2025-08-01", periods=150, freq="D"))
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            return h if interval == "60" else d
+    b = Bot(C(h), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+            vol_min_body=2.05, vol_min_brk=1.02)
+    assert b.step()[0]["action"] in ("flat", "skip_weak")

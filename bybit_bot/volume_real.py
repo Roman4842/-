@@ -16,6 +16,7 @@ STARTS = ["2023-01-01", "2025-01-01"]
 
 def run(args):
     start, setname, prof, *heat = args
+    flt = heat[1] if len(heat) > 1 else {}
     import bot as botmod
     from bot import Bot, PARAMS
     from sim import BybitSim
@@ -28,7 +29,7 @@ def run(args):
     r, lev = PROFILES[prof]
     ex = BybitSim(data, 105.28, specs=SPECS, bar_hours=1.0)
     b = Bot(ex, symbols=syms, params=Params(**{**PARAMS.to_dict(), "risk_per_trade": r, "max_leverage": lev}),
-            dry_run=False, state_file=None, use_limit=False, mode="volume", max_heat=heat[0] if heat else 0.0)
+            dry_run=False, state_file=None, use_limit=False, mode="volume", max_heat=heat[0] if heat else 0.0, **flt)
     for t in data[syms[0]].index:
         ex.advance(t)
         if t >= pd.Timestamp(start):
@@ -37,7 +38,7 @@ def run(args):
                 break
     eq = pd.Series(ex.equity_curve); eq = eq[eq.index >= start]
     days = (eq.index[-1] - eq.index[0]).days
-    return start, setname, prof + (f" heat{heat[0]*100:.0f}%" if heat and heat[0] else ""), eq.iloc[-1], (eq / eq.cummax() - 1).min() * 100, len(ex.trades) / days, ex.liquidated
+    return start, setname, prof + (f" heat{heat[0]*100:.0f}%" if heat and heat[0] else "") + (" " + ",".join(f"{k[4:]}={x}" for k, x in flt.items()) if flt else ""), eq.iloc[-1], (eq / eq.cummax() - 1).min() * 100, len(ex.trades) / days, ex.liquidated
 
 
 if __name__ == "__main__":

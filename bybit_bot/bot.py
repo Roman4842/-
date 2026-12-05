@@ -55,7 +55,7 @@ class Bot:
                  sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
                  guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5,
                  vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
-                 vol_be_r: float = 1.0):
+                 vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -74,6 +74,8 @@ class Bot:
         # режим "volume" (годинні свічки): пробій vol_n-годинного каналу при обсязі > vol_mult × середній,
         # за денним трендом; стоп vol_stop_atr × ATR(24 год), вихід через vol_hours годин (intraday.py)
         self.vol_n, self.vol_mult, self.vol_stop_atr, self.vol_hours = vol_n, vol_mult, vol_stop_atr, vol_hours
+        # фільтр «імпульсу»: тіло свічки пробою ≥ vol_min_body×ATR, закриття за рівнем ≥ vol_min_brk×ATR
+        self.vol_min_body, self.vol_min_brk = vol_min_body, vol_min_brk
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
@@ -245,9 +247,13 @@ class Bot:
         dd = self.c.klines(sym, "D", limit=150)
         dc = dd["close"]
         trend = 1 if dc.iloc[-1] > dc.ewm(span=50, adjust=False).mean().iloc[-1] else -1
-        sig = 1 if price > win["high"].max() and trend > 0 else -1 if price < win["low"].min() and trend < 0 else 0
+        h_a = float(h_atr(df).iloc[-1])
+        brk = self.vol_min_brk * h_a
+        sig = 1 if price > win["high"].max() + brk and trend > 0 else -1 if price < win["low"].min() - brk and trend < 0 else 0
         if sig == 0:
             return self._act("flat", symbol=sym, close=price, mode="volume")
+        if abs(price - float(df["open"].iloc[-1])) < self.vol_min_body * h_a:
+            return self._act("skip_weak", symbol=sym, side=sig, mode="volume")
         if self.state.get("halted"):
             return self._act("skip_halted", symbol=sym, side=sig)
         if sig * self.c.funding_rate(sym) > MAX_ADVERSE_FUNDING:
@@ -255,7 +261,7 @@ class Bot:
         mult = self._mult[0] if sig > 0 else self._mult[1]
         if mult <= 0:
             return self._act("skip_agents", symbol=sym, side=sig)
-        stop_dist = self.vol_stop_atr * float(h_atr(df).iloc[-1])
+        stop_dist = self.vol_stop_atr * h_a
         qty = round_step(min(capital * self.p.risk_per_trade / stop_dist, capital * self.p.max_leverage / price) * mult,
                          inst["qty_step"])
         if self.max_heat > 0 and self._open_risk + qty * stop_dist > self.max_heat * self._equity:
@@ -541,7 +547,9 @@ def main():
               tp_r=float(os.environ.get("BOT_TAKE_PROFIT_R", "0")),
               tp_frac=float(os.environ.get("BOT_TAKE_PROFIT_PART", "50")) / 100,
               vol_mult=float(os.environ.get("BOT_VOLUME_MULT", "3")),
-              vol_be_r=float(os.environ.get("BOT_BREAKEVEN_R", "1")))
+              vol_be_r=float(os.environ.get("BOT_BREAKEVEN_R", "1")),
+              vol_min_body=float(os.environ.get("BOT_MIN_BODY_ATR", "2.05")),   # фільтр імпульсу (diagnose_volume.py)
+              vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))

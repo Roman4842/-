@@ -122,12 +122,14 @@ def backtest(df: pd.DataFrame, signals: dict[int, Sig], risk=0.01, max_lev=5.0, 
 NAN = float("nan")
 
 
-def strat_breakout(df, n=48, stop_atr=2.0, rr=NAN, max_bars=72, vol_mult=0.0, trend=True):
+def strat_breakout(df, n=48, stop_atr=2.0, rr=NAN, max_bars=72, vol_mult=0.0, trend=True,
+                   min_body=0.0, min_brk=0.0):
     """Пробій N-годинного каналу в бік денного тренду; стоп stop_atr×ATR; ціль rr×R або вихід за часом.
     vol_mult>0: лише якщо обсяг свічки пробою > vol_mult × середній обсяг за n свічок («зайшли великі гроші»)."""
     a, tr = atr(df).to_numpy(), daily_trend(df).to_numpy()
     if not trend:
         tr = np.where(np.isnan(tr), 0, 1.0) * 0 + 1
+    o_ = df.open.to_numpy()
     vok = (df.volume > vol_mult * df.volume.rolling(n).mean().shift(1)).to_numpy() if vol_mult else np.ones(len(df), bool)
     hi = df.high.rolling(n).max().shift(1).to_numpy()
     lo = df.low.rolling(n).min().shift(1).to_numpy()
@@ -136,7 +138,11 @@ def strat_breakout(df, n=48, stop_atr=2.0, rr=NAN, max_bars=72, vol_mult=0.0, tr
     for i in range(n + 1, len(df)):
         if not vok[i]:
             continue
-        for sd, cond in ((1, c[i] > hi[i] and tr[i] > 0), (-1, c[i] < lo[i] and (tr[i] < 0 or not trend))):
+        # «імпульс» (displacement): тіло свічки ≥ min_body×ATR і закриття за рівнем ≥ min_brk×ATR
+        if min_body and abs(c[i] - o_[i]) < min_body * a[i]:
+            continue
+        for sd, cond in ((1, c[i] > hi[i] + min_brk * a[i] and tr[i] > 0),
+                         (-1, c[i] < lo[i] - min_brk * a[i] and (tr[i] < 0 or not trend))):
             if cond:
                 st = c[i] - sd * stop_atr * a[i]
                 out[i] = Sig(sd, NAN, st, c[i] + sd * rr * stop_atr * a[i] if rr == rr else NAN, 1, max_bars)
