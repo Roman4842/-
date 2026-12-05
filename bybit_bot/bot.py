@@ -53,7 +53,8 @@ class Bot:
                  allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
                  mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
                  sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
-                 guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5):
+                 guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5,
+                 vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -69,6 +70,9 @@ class Bot:
         self.guards = guards or []             # захисні агенти (guards.py)
         # часткова фіксація прибутку: tp_frac позиції лімітним reduce-only ордером на +tp_r × R
         self.tp_r, self.tp_frac = tp_r, tp_frac
+        # режим "volume" (годинні свічки): пробій vol_n-годинного каналу при обсязі > vol_mult × середній,
+        # за денним трендом; стоп vol_stop_atr × ATR(24 год), вихід через vol_hours годин (intraday.py)
+        self.vol_n, self.vol_mult, self.vol_stop_atr, self.vol_hours = vol_n, vol_mult, vol_stop_atr, vol_hours
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
@@ -199,7 +203,78 @@ class Bot:
             self._verify(sym, expect_side=1, stop=stop)
         return self._act("enter", symbol=sym, side=1, qty=qty, price=price, stop=stop, mode="always")
 
+    def _handle_volume(self, sym: str, capital: float):
+        from intraday import atr as h_atr
+        df = self.c.klines(sym, "60", limit=300)
+        if len(df) < self.vol_n + 30:
+            return self._act("no_data", symbol=sym, bars=len(df))
+        bar = df.index[-1]
+        if self.state["last_bar"].get(sym) == str(bar):
+            return self._act("already_done", symbol=sym, bar=str(bar))
+        self.state["last_bar"][sym] = str(bar)
+        inst = self.c.instrument(sym)
+        pos = self.c.position(sym)
+        price = float(df["close"].iloc[-1])
+        times = self.state.setdefault("entry_bar", {})
+        if pos["side"] != 0:
+            t0 = pd.Timestamp(times.get(sym, str(bar)))
+            age = int((bar - t0) / pd.Timedelta(hours=1)) + 1
+            if age >= self.vol_hours:
+                if not self.dry:
+                    self.c.market_order(sym, -pos["side"], pos["size"], reduce_only=True)
+                    self._verify(sym, expect_side=0)
+                times.pop(sym, None)
+                return self._act("exit", symbol=sym, side=pos["side"], qty=pos["size"], price=price,
+                                 reason="time", mode="volume")
+            return self._act("hold", symbol=sym, side=pos["side"], hours=age, mode="volume")
+        times.pop(sym, None)
+        win = df.iloc[-self.vol_n - 1:-1]
+        if df["volume"].iloc[-1] <= self.vol_mult * win["volume"].mean():
+            return self._act("flat", symbol=sym, close=price, mode="volume")
+        dd = self.c.klines(sym, "D", limit=150)
+        dc = dd["close"]
+        trend = 1 if dc.iloc[-1] > dc.ewm(span=50, adjust=False).mean().iloc[-1] else -1
+        sig = 1 if price > win["high"].max() and trend > 0 else -1 if price < win["low"].min() and trend < 0 else 0
+        if sig == 0:
+            return self._act("flat", symbol=sym, close=price, mode="volume")
+        if self.state.get("halted"):
+            return self._act("skip_halted", symbol=sym, side=sig)
+        if sig * self.c.funding_rate(sym) > MAX_ADVERSE_FUNDING:
+            return self._act("skip_funding", symbol=sym, side=sig)
+        mult = self._mult[0] if sig > 0 else self._mult[1]
+        if mult <= 0:
+            return self._act("skip_agents", symbol=sym, side=sig)
+        stop_dist = self.vol_stop_atr * float(h_atr(df).iloc[-1])
+        qty = round_step(min(capital * self.p.risk_per_trade / stop_dist, capital * self.p.max_leverage / price) * mult,
+                         inst["qty_step"])
+        if self.max_heat > 0 and self._open_risk + qty * stop_dist > self.max_heat * self._equity:
+            qty = round_step(max(self.max_heat * self._equity - self._open_risk, 0) / stop_dist, inst["qty_step"])
+        step = float(inst["qty_step"])
+        min_q = max(inst["min_qty"], round_step(inst.get("min_notional", 5.0) / price + step * 0.999999, inst["qty_step"]))
+        note = None
+        if qty < min_q:
+            budget = self.p.risk_per_trade * self._equity   # як у денному режимі: мінімальний ордер для малого рахунку
+            if (self.allow_min_order and self._open_risk + min_q * stop_dist <= budget
+                    and min_q * price <= self._equity * self.p.max_leverage):
+                qty, note = min_q, "min_order"
+            else:
+                return self._act("skip_small", symbol=sym, qty=qty, min_qty=min_q)
+        self._open_risk += qty * stop_dist
+        stop = round_step(price - sig * stop_dist, inst["tick"])
+        if not self.dry:
+            self.c.set_leverage(sym, self.p.max_leverage)
+            if self.use_limit and hasattr(self.c, "limit_then_market"):
+                self.c.limit_then_market(sym, sig, qty, stop_loss=stop, qty_step=inst["qty_step"])
+            else:
+                self.c.market_order(sym, sig, qty, stop_loss=stop)
+            self._verify(sym, expect_side=sig, stop=stop)
+        times[sym] = str(bar + pd.Timedelta(hours=1))
+        return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode="volume",
+                         **({"note": note} if note else {}))
+
     def _handle(self, sym: str, capital: float):
+        if self.mode == "volume":
+            return self._handle_volume(sym, capital)
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
         need = (self.always_slow if self.mode == "always" else max(self.p.trend_len, self.p.entry_len, self.p.atr_len)) + 2
         if len(df) < need:
@@ -452,7 +527,8 @@ def main():
               always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")),
               guards=__import__("guards").build_guards(os.environ.get("BOT_GUARDS", "")),
               tp_r=float(os.environ.get("BOT_TAKE_PROFIT_R", "0")),
-              tp_frac=float(os.environ.get("BOT_TAKE_PROFIT_PART", "50")) / 100)
+              tp_frac=float(os.environ.get("BOT_TAKE_PROFIT_PART", "50")) / 100,
+              vol_mult=float(os.environ.get("BOT_VOLUME_MULT", "3")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))
@@ -479,7 +555,11 @@ def main():
             log.exception("Помилка проходу")
         if not args.loop:
             break
-        wait = seconds_to_next_run()
+        if bot.mode == "volume":   # годинний режим: щогодини через хвилину після закриття свічки
+            now = datetime.now(timezone.utc)
+            wait = 3600 - (now.minute * 60 + now.second) + 60
+        else:
+            wait = seconds_to_next_run()
         log.info("Наступний прохід через %.1f год", wait / 3600)
         time.sleep(wait)
 

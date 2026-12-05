@@ -503,3 +503,31 @@ def test_take_profit_partial_on_sim():
     assert ex.cash == pytest.approx(1000 + 8)          # +8 з половини позиції
     ex.market_order("X", -1, 1.0, reduce_only=True); ex.advance(idx[2])
     assert ex.pos["X"]["side"] == 0 and "X" not in ex.tp
+
+
+def test_volume_mode_enters_on_volume_breakout_and_exits_by_time():
+    import numpy as np
+    import pandas as pd
+    n = 200
+    idx = pd.date_range("2026-01-01", periods=n, freq="h")
+    close = np.linspace(100, 110, n)            # плавний ріст, денний тренд угору
+    close[-1] = 120                             # пробій каналу
+    vol = np.ones(n); vol[-1] = 10              # обсяг ×10
+    h = pd.DataFrame({"open": close - 0.1, "high": close + 0.2, "low": close - 0.3, "close": close, "volume": vol}, index=idx)
+    didx = pd.date_range("2025-08-01", periods=150, freq="D")
+    d = pd.DataFrame({"open": 1, "high": 1, "low": 1, "close": np.linspace(50, 110, 150), "volume": 1}, index=didx)
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            return h if interval == "60" else d
+    fc = C(h)
+    b = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None, mode="volume", use_limit=False)
+    b.verify = False
+    a = b.step()[0]
+    assert a["action"] == "enter" and a["side"] == 1 and a["stop"] < 120
+    # позиція відкрита 120 годин → вихід за часом
+    fc.pos = {"side": 1, "size": a["qty"], "stop": a["stop"], "entry": 120.0}
+    b.state["last_bar"] = {}
+    b.state["entry_bar"]["BTCUSDT"] = str(idx[-1] - pd.Timedelta(hours=119))
+    a2 = b.step()[0]
+    assert a2["action"] == "exit" and a2["reason"] == "time"

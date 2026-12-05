@@ -19,10 +19,12 @@ class SimExchange:
     def __init__(self, data: dict[str, pd.DataFrame], equity: float = 1000.0,
                  fee=TAKER_FEE, slippage=SLIPPAGE, funding_per_8h=FUNDING_PER_8H,
                  qty_step="0.000001", tick="0.0001", min_qty=0.0, specs: dict | None = None,
-                 mmr: float = 0.005, maker_entry: bool = False, maker_fee: float = 0.0002):
+                 mmr: float = 0.005, maker_entry: bool = False, maker_fee: float = 0.0002,
+                 bar_hours: float = 24.0):
         self.data = data
         self.cash = equity
-        self.fee, self.slip, self.funding = fee, slippage, funding_per_8h * 3  # 3 виплати на добу
+        self.fee, self.slip, self.funding = fee, slippage, funding_per_8h * bar_hours / 8  # фандинг за одну свічку
+        self.bar_hours = bar_hours
         self.qty_step, self.tick, self.min_qty = qty_step, tick, min_qty
         self.specs = specs or {}   # {symbol: {"qty_step","min_qty","tick","min_notional"}}
         self.mmr = mmr
@@ -41,7 +43,17 @@ class SimExchange:
     # ----------------------------------------------- інтерфейс BybitClient
     def klines(self, symbol, interval="D", limit=300):
         df = self.data[symbol]
-        return df[df.index <= self.t].tail(limit)
+        j = df.index.searchsorted(self.t, side="right")
+        if interval == "D" and self.bar_hours < 24:   # денні свічки з дрібніших: лише завершені дні
+            end = (self.t + pd.Timedelta(hours=self.bar_hours)).normalize()
+            key = (symbol, end)
+            if getattr(self, "_dcache", (None,))[0] != key:
+                k = df.index.searchsorted(end)
+                part = df.iloc[max(0, k - int((limit + 2) * 24 / self.bar_hours)):k]
+                self._dcache = (key, part.resample("1D").agg({"open": "first", "high": "max", "low": "min",
+                                                              "close": "last", "volume": "sum"}).dropna())
+            return self._dcache[1].tail(limit)
+        return df.iloc[max(0, j - limit):j]
 
     def instrument(self, symbol):
         return self.specs.get(symbol, {"qty_step": self.qty_step, "min_qty": self.min_qty,
@@ -58,7 +70,7 @@ class SimExchange:
         return dict(self.pos[symbol])
 
     def funding_rate(self, symbol):
-        return self.funding / 3
+        return self.funding * 8 / self.bar_hours
 
     def set_leverage(self, symbol, lev):
         self.lev[symbol] = float(lev)
@@ -117,8 +129,11 @@ class SimExchange:
 
     # ----------------------------------------------------- рушій симуляції
     def _last_close(self, s):
+        if self.t is None:
+            return 0.0
         df = self.data[s]
-        return float(df[df.index <= self.t]["close"].iloc[-1]) if self.t is not None and (df.index <= self.t).any() else 0.0
+        j = df.index.searchsorted(self.t, side="right")
+        return float(df["close"].iat[j - 1]) if j else 0.0
 
     def _unreal(self, s):
         p = self.pos[s]
