@@ -300,3 +300,64 @@ class BybitSim(SimExchange):
         if self.equity_usdt() <= 0:
             self._liquidate_all(t)
         self.equity_curve[t] = self.equity_usdt()
+
+
+class HourlyBybitSim(BybitSim):
+    """Рішення бота — по денних свічках, а стопи/ліквідація/фандинг — година за годиною
+    (як на біржі: стоп-маркет спрацьовує в ту годину, коли ціна торкнулась стопу)."""
+
+    def __init__(self, data, hourly: dict[str, pd.DataFrame], *a, **kw):
+        super().__init__(data, *a, **kw)
+        self.h = {s: df for s, df in hourly.items()}
+
+    def advance(self, t):
+        hours = {s: h[(h.index >= t) & (h.index < t + pd.Timedelta(days=1))] for s, h in self.h.items()}
+        if not all(len(x) for x in hours.values()):
+            return super().advance(t)     # немає годинних даних — денна логіка
+        self.t = t
+        orders, self.orders = self.orders, []
+        for sym in self.data:
+            if t not in self.data[sym].index:
+                continue
+            o = hours[sym]["open"].iloc[0] if sym in hours else self.data[sym].loc[t, "open"]
+            for (_, side, qty, sl, ro) in [x for x in orders if x[0] == sym]:
+                p = self.pos[sym]
+                if ro:
+                    if p["side"] == -side:
+                        SimExchange._close(self, sym, o, t, "exit_channel")
+                elif p["side"] == 0:
+                    self._n_entries += 1
+                    maker = self.maker_fill > 0 and (self._n_entries % round(1 / self.maker_fill) == 0)
+                    px = o if maker else o * (1 + self.slip * side)
+                    fee = qty * px * (self.maker_fee if maker else self.fee)
+                    self.cash -= fee
+                    self.pos[sym] = {"side": side, "size": qty, "stop": sl, "entry": px}
+                    self.open_tr[sym] = Trade(side, t, px, qty, pnl=-fee)
+        n = min(len(x) for x in hours.values())
+        last = {}
+        for k in range(n):
+            bar = {s: hours[s].iloc[k] for s in hours}
+            for s, b in bar.items():
+                p = self.pos.get(s)
+                if p and p["side"] and p["stop"] is not None:
+                    if p["side"] > 0 and b["low"] <= p["stop"]:
+                        self._close(s, min(b["open"], p["stop"]), t, "stop")
+                    elif p["side"] < 0 and b["high"] >= p["stop"]:
+                        self._close(s, max(b["open"], p["stop"]), t, "stop")
+                last[s] = b["close"]
+            openp = [s for s in bar if self.pos[s]["side"]]
+            if openp:
+                worst = {s: bar[s]["low"] if self.pos[s]["side"] > 0 else bar[s]["high"] for s in openp}
+                w_eq = self.cash + sum(self.pos[s]["side"] * self.pos[s]["size"] * (worst[s] - self.pos[s]["entry"]) for s in openp)
+                if w_eq <= sum(self._maint(s, worst[s]) for s in openp):
+                    self._liquidate_all(t)
+                    break
+            if k % 8 == 7:   # фандинг кожні 8 годин
+                for s in openp:
+                    if self.pos[s]["side"]:
+                        f = self.pos[s]["size"] * bar[s]["close"] * self.funding / 3
+                        self.cash -= f
+                        self.open_tr[s].pnl -= f
+        if self.equity_usdt() <= 0:
+            self._liquidate_all(t)
+        self.equity_curve[t] = self.equity_usdt()
