@@ -19,15 +19,17 @@ class SimExchange:
     def __init__(self, data: dict[str, pd.DataFrame], equity: float = 1000.0,
                  fee=TAKER_FEE, slippage=SLIPPAGE, funding_per_8h=FUNDING_PER_8H,
                  qty_step="0.000001", tick="0.0001", min_qty=0.0, specs: dict | None = None,
-                 mmr: float = 0.005):
+                 mmr: float = 0.005, maker_entry: bool = False, maker_fee: float = 0.0002):
         self.data = data
         self.cash = equity
         self.fee, self.slip, self.funding = fee, slippage, funding_per_8h * 3  # 3 виплати на добу
         self.qty_step, self.tick, self.min_qty = qty_step, tick, min_qty
         self.specs = specs or {}   # {symbol: {"qty_step","min_qty","tick","min_notional"}}
         self.mmr = mmr
+        self.maker_entry, self.maker_fee = maker_entry, maker_fee  # вхід лімітним ордером (оптимістично: завжди виконано)
         self.liquidated = False
         self.skipped_small = 0
+        self.lev: dict[str, float] = {}
         self.t: pd.Timestamp | None = None
         self.pos = {s: {"side": 0, "size": 0.0, "stop": None, "entry": 0.0} for s in data}
         self.orders: list[tuple] = []     # чекають відкриття наступної свічки
@@ -54,13 +56,21 @@ class SimExchange:
         return self.funding / 3
 
     def set_leverage(self, symbol, lev):
-        pass
+        self.lev[symbol] = float(lev)
 
     def market_order(self, symbol, side, qty, stop_loss=None, reduce_only=False):
         sp = self.instrument(symbol)
         if not reduce_only and (qty < sp["min_qty"] or qty * self._last_close(symbol) < sp.get("min_notional", 0)):
             from bybit_client import BybitError
             raise BybitError(110094, "order below minimum")  # як справжня біржа
+        if not reduce_only:
+            # перевірка маржі (cross): сума початкових маржей ≤ капітал
+            px = self._last_close(symbol)
+            used = sum(p["size"] * self._last_close(s) / self.lev.get(s, 1.0) for s, p in self.pos.items() if p["side"])
+            used += sum(q * self._last_close(s_) / self.lev.get(s_, 1.0) for (s_, sd, q, sl, ro) in self.orders if not ro)
+            if used + qty * px / self.lev.get(symbol, 1.0) > self.equity_usdt():
+                from bybit_client import BybitError
+                raise BybitError(110007, "insufficient available balance")
         self.orders.append((symbol, side, qty, stop_loss, reduce_only))
         return {"orderId": f"sim-{len(self.orders)}"}
 
@@ -100,8 +110,8 @@ class SimExchange:
                     if p["side"] == -side:
                         self._close(sym, o, t, "exit_channel")
                 elif p["side"] == 0:
-                    px = o * (1 + self.slip * side)
-                    fee = qty * px * self.fee
+                    px = o if self.maker_entry else o * (1 + self.slip * side)
+                    fee = qty * px * (self.maker_fee if self.maker_entry else self.fee)
                     self.cash -= fee
                     self.pos[sym] = {"side": side, "size": qty, "stop": sl, "entry": px}
                     self.open_tr[sym] = Trade(side, t, px, qty, pnl=-fee)

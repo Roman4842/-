@@ -295,3 +295,63 @@ def test_http_errors_become_bybit_errors_and_dont_stop_other_symbols(monkeypatch
     fc = Half(make_df(BREAKOUT))
     acts = Bot(fc, symbols=["ETHUSDT", "BTCUSDT"], params=P, dry_run=False, state_file=None).step()
     assert [a["action"] for a in acts] == ["error", "enter"]
+
+
+def test_min_order_used_for_small_account_when_risk_allows():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
+
+    class Small(FakeClient):
+        def equity_usdt(self): return 6.0
+        def instrument(self, s): return {"qty_step": "0.1", "min_qty": 0.1, "tick": "0.01", "min_notional": 5.0}
+    p_hi = Params(**{**P.to_dict(), "risk_per_trade": 0.20, "max_leverage": 10})
+    fc = Small(make_df(closes))
+    acts = Bot(fc, symbols=["X1", "X2", "X3"], params=p_hi, dry_run=False, state_file=None).step()
+    # розрахунковий розмір < 0.1, але ризик мінімального ордера ≤ 20% депозиту => вхід мінімальним
+    assert acts[0]["action"] == "enter" and acts[0].get("note") == "min_order" and acts[0]["qty"] == pytest.approx(0.1)
+    p_lo = Params(**{**P.to_dict(), "risk_per_trade": 0.001, "max_leverage": 10})
+    acts = Bot(Small(make_df(closes)), symbols=["X1", "X2", "X3"], params=p_lo, dry_run=False, state_file=None).step()
+    assert acts[0]["action"] == "skip_small"  # при малому ризику — пропуск
+    acts = Bot(Small(make_df(closes)), symbols=["X1", "X2", "X3"], params=p_hi, dry_run=False, state_file=None,
+               allow_min_order=False).step()
+    assert acts[0]["action"] == "skip_small"
+
+
+def test_min_notional_respected():
+    closes = np.r_[np.full(40, 1.0), np.linspace(1.0, 1.2, 10)]
+
+    class Cheap(FakeClient):
+        def equity_usdt(self): return 1000.0
+        def instrument(self, s): return {"qty_step": "1", "min_qty": 1, "tick": "0.0001", "min_notional": 5.0}
+    acts = Bot(Cheap(make_df(closes)), symbols=[f"X{i}" for i in range(5)], params=Params(**{**P.to_dict(), "risk_per_trade": 0.001}),
+               dry_run=False, state_file=None).step()
+    a = acts[0]
+    assert a["action"] == "enter" and a["qty"] * a["price"] >= 5.0
+
+
+def test_new_listing_without_history_is_skipped():
+    fc = FakeClient(make_df([100.0] * 5))
+    acts = Bot(fc, symbols=["NEW"], params=P, dry_run=False, state_file=None).step()
+    assert acts[0]["action"] == "no_data"
+
+
+def test_limit_then_market_falls_back_to_market_for_unfilled_rest(monkeypatch):
+    import bybit_client
+    monkeypatch.setattr(bybit_client.time, "sleep", lambda s: None)
+    calls = []
+
+    class C(BybitClient):
+        def _request(self, method, path, params=None, auth=False):
+            calls.append((path, params))
+            if path == "/v5/market/orderbook":
+                return {"b": [["99.5", "1"]], "a": [["100.5", "1"]]}
+            if path == "/v5/order/create":
+                return {"orderId": "L1"}
+            if path == "/v5/order/realtime":
+                return {"list": [{"orderStatus": "PartiallyFilled", "cumExecQty": "0.3"}]}
+            return {}
+    c = C("k", "s")
+    c.limit_then_market("BTCUSDT", 1, 1.0, stop_loss=90, qty_step="0.001", wait_sec=0)
+    creates = [p for path, p in calls if path == "/v5/order/create"]
+    assert creates[0]["orderType"] == "Limit" and creates[0]["timeInForce"] == "PostOnly" and creates[0]["price"] == "99.5"
+    assert creates[1]["orderType"] == "Market" and float(creates[1]["qty"]) == pytest.approx(0.7)
+    assert any(path == "/v5/order/cancel" for path, _ in calls)

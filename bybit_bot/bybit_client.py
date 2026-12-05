@@ -154,6 +154,52 @@ class BybitClient:
             "reduceOnly": reduce_only, "positionIdx": 0,
         }, auth=True)
 
+    def best_bid_ask(self, symbol: str) -> tuple[float, float]:
+        res = self._request("GET", "/v5/market/orderbook", {"category": "linear", "symbol": symbol, "limit": 1})
+        return float(res["b"][0][0]), float(res["a"][0][0])
+
+    def order_status(self, symbol: str, order_id: str) -> dict:
+        res = self._request("GET", "/v5/order/realtime", {"category": "linear", "symbol": symbol,
+                                                          "orderId": order_id}, auth=True)
+        return res["list"][0] if res["list"] else {}
+
+    def cancel_order(self, symbol: str, order_id: str) -> None:
+        try:
+            self._request("POST", "/v5/order/cancel", {"category": "linear", "symbol": symbol,
+                                                       "orderId": order_id}, auth=True)
+        except BybitError as e:
+            if e.code not in (110001, 170213):  # ордер вже виконано / не існує
+                raise
+
+    def limit_then_market(self, symbol: str, side: int, qty: float, stop_loss: float | None = None,
+                          qty_step: str = "0.001", wait_sec: int = 60, poll_sec: float = 3.0) -> float:
+        """Спершу лімітний PostOnly по найкращій ціні своєї сторони (комісія maker 0.02%),
+        якщо за wait_sec не виконався повністю — скасувати і добрати залишок ринковим.
+        Повертає виконану кількість."""
+        bid, ask = self.best_bid_ask(symbol)
+        px = bid if side > 0 else ask
+        res = self._request("POST", "/v5/order/create", {
+            "category": "linear", "symbol": symbol, "side": "Buy" if side > 0 else "Sell",
+            "orderType": "Limit", "price": str(px), "qty": str(qty), "timeInForce": "PostOnly",
+            "stopLoss": str(stop_loss) if stop_loss else None,
+            "slTriggerBy": "MarkPrice" if stop_loss else None, "positionIdx": 0}, auth=True)
+        oid = res["orderId"]
+        filled = 0.0
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(poll_sec)
+            st = self.order_status(symbol, oid)
+            filled = float(st.get("cumExecQty") or 0)
+            if st.get("orderStatus") in ("Filled", "Cancelled", "Rejected", "Deactivated"):
+                break
+        self.cancel_order(symbol, oid)
+        st = self.order_status(symbol, oid)
+        filled = float(st.get("cumExecQty") or filled)
+        rest = round_step(qty - filled, qty_step)
+        if rest > 0:
+            self.market_order(symbol, side, rest, stop_loss=stop_loss)
+        return qty
+
     def set_stop(self, symbol: str, stop_loss: float) -> dict:
         return self._request("POST", "/v5/position/trading-stop", {
             "category": "linear", "symbol": symbol, "stopLoss": str(stop_loss),

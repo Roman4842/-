@@ -47,12 +47,17 @@ MAX_DRAWDOWN = 0.25
 
 class Bot:
     def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
-                 state_file: str | None = "bot_state.json", notifier=None):
+                 state_file: str | None = "bot_state.json", notifier=None,
+                 allow_min_order: bool = True, use_limit: bool = True):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
         self.dry = dry_run
         self.state_file = state_file
+        self.allow_min_order = allow_min_order   # мінімальний ордер для малих рахунків
+        self.use_limit = use_limit               # вхід лімітним (maker), потім ринковим
+        self._equity = 0.0
+        self._open_risk = 0.0
         self.notify = notifier or (lambda text: None)
         self.state = self._load_state()
         # після ордера на справжній біржі перевіряємо, що позиція/стоп дійсно є
@@ -99,12 +104,24 @@ class Bot:
         """Один прохід по всіх монетах. Викликати після закриття денної свічки."""
         self.actions = []
         equity = self.c.equity_usdt()
+        self._equity = equity
         st = self.state
         st["peak_equity"] = max(st.get("peak_equity", 0.0), equity)
         dd = 1 - equity / st["peak_equity"] if st["peak_equity"] > 0 else 0.0
         if dd >= MAX_DRAWDOWN and not st.get("halted"):
             st["halted"] = True
             self._act("halt", equity=equity, peak=st["peak_equity"], drawdown=round(dd, 3))
+        # сумарний ризик відкритих позицій (до їхніх стопів) — для ліміту на мінімальні ордери
+        self._open_risk = 0.0
+        if self.allow_min_order:
+            for s in self.symbols:
+                try:
+                    ps = self.c.position(s)
+                except BybitError:
+                    continue
+                if ps["side"] and ps["stop"]:
+                    px = ps["entry"]
+                    self._open_risk += ps["size"] * max(0.0, ps["side"] * (px - ps["stop"]))
         per_symbol = equity / len(self.symbols)
         log.info("Капітал %.2f USDT, на монету %.2f, просадка %.1f%%", equity, per_symbol, dd * 100)
         for sym in self.symbols:
@@ -118,6 +135,8 @@ class Bot:
 
     def _handle(self, sym: str, capital: float):
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
+        if len(df) < max(self.p.trend_len, self.p.entry_len, self.p.atr_len) + 2:
+            return self._act("no_data", symbol=sym, bars=len(df))  # монета щойно з'явилась
         bar = str(df.index[-1])
         if self.state["last_bar"].get(sym) == bar:
             return self._act("already_done", symbol=sym, bar=bar)
@@ -152,16 +171,39 @@ class Bot:
         if sig * funding > MAX_ADVERSE_FUNDING:  # лонг платить при +, шорт при -
             return self._act("skip_funding", symbol=sym, side=sig, funding=funding)
         price = row["close"]
+        stop_dist = self.p.stop_atr * row["atr"]
         qty = round_step(position_qty(capital, price, row["atr"], self.p), inst["qty_step"])
-        if qty < inst["min_qty"] or qty * price < inst.get("min_notional", 5.0):
-            return self._act("skip_small", symbol=sym, qty=qty, min_qty=inst["min_qty"],
-                             notional=round(qty * price, 2))
-        stop = round_step(price - sig * self.p.stop_atr * row["atr"], inst["tick"])
+        min_notional = inst.get("min_notional", 5.0)
+        # найменший ордер, який прийме біржа
+        step = float(inst["qty_step"])
+        min_q = max(inst["min_qty"], round_step(min_notional / price + step * 0.999999, inst["qty_step"]))
+        note = None
+        if qty < min_q:
+            eq = self._equity
+            # Малий рахунок: дозволяємо мінімальний ордер, якщо його ризик (до стопу) не більший
+            # за risk_per_trade від УСЬОГО депозиту, а номінал вміщується в плече.
+            # ...і сумарний ризик усіх відкритих позицій разом з нею не перевищує той самий бюджет.
+            budget = self.p.risk_per_trade * eq
+            if (self.allow_min_order and min_q * stop_dist <= budget
+                    and self._open_risk + min_q * stop_dist <= budget
+                    and min_q * price <= eq * self.p.max_leverage):
+                qty, note = min_q, "min_order"
+                self._open_risk += min_q * stop_dist
+            else:
+                return self._act("skip_small", symbol=sym, qty=qty, min_qty=min_q,
+                                 notional=round(qty * price, 2))
+        stop = round_step(price - sig * stop_dist, inst["tick"])
         if not self.dry:
             self.c.set_leverage(sym, self.p.max_leverage)
-            self.c.market_order(sym, sig, qty, stop_loss=stop)
+            if self.use_limit and hasattr(self.c, "limit_then_market"):
+                self.c.limit_then_market(sym, sig, qty, stop_loss=stop, qty_step=inst["qty_step"])
+            else:
+                self.c.market_order(sym, sig, qty, stop_loss=stop)
             self._verify(sym, expect_side=sig, stop=stop)
-        return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop)
+        rec = dict(symbol=sym, side=sig, qty=qty, price=price, stop=stop)
+        if note:
+            rec["note"] = note
+        return self._act("enter", **rec)
 
 
 def preflight(client: BybitClient, symbols=SYMBOLS) -> bool:
