@@ -184,7 +184,8 @@ class Bot:
 
     def _handle(self, sym: str, capital: float):
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
-        if len(df) < max(self.p.trend_len, self.p.entry_len, self.p.atr_len) + 2:
+        need = (self.always_slow if self.mode == "always" else max(self.p.trend_len, self.p.entry_len, self.p.atr_len)) + 2
+        if len(df) < need:
             return self._act("no_data", symbol=sym, bars=len(df))  # монета щойно з'явилась
         bar = str(df.index[-1])
         if self.state["last_bar"].get(sym) == bar:
