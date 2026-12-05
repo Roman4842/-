@@ -32,7 +32,8 @@ from strategy import Params, add_indicators, entry_signal, exit_signal, position
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 # Параметри обрані walk-forward тестом (див. README_BOT.md)
 PARAMS = Params(entry_len=30, exit_len=20, trend_len=50, atr_len=20,
-                stop_atr=3.0, risk_per_trade=0.02, max_leverage=2.0, allow_short=True)
+                stop_atr=3.0, risk_per_trade=0.02, max_leverage=2.0, allow_short=True,
+                trail_atr_cap=1.5)
 
 log = logging.getLogger("bot")
 

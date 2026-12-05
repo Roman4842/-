@@ -260,3 +260,11 @@ def test_preflight_flags_small_capital():
         def instrument(self, s): return {"qty_step": "0.001", "min_qty": 1.0, "tick": "0.1"}
     closes = np.r_[np.full(200, 100.0), np.linspace(100, 120, 10)]
     assert preflight(C(make_df(closes)), symbols=["BTCUSDT"]) is False
+
+
+def test_trail_atr_cap_tightens_stop_when_volatility_explodes():
+    from strategy import trail_stop
+    row = pd.Series({"close": 100.0, "atr": 10.0, "atr_ref": 4.0})
+    loose = trail_stop(-1, 1e9, row, Params(stop_atr=3, trail_atr_cap=0))
+    tight = trail_stop(-1, 1e9, row, Params(stop_atr=3, trail_atr_cap=1.5))
+    assert loose == pytest.approx(130.0) and tight == pytest.approx(118.0)

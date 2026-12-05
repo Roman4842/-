@@ -27,6 +27,9 @@ class Params:
     risk_per_trade: float = 0.01   # частка капіталу, яку втрачаємо при спрацюванні стопу
     max_leverage: float = 2.0  # обмеження номіналу позиції відносно капіталу
     allow_short: bool = True
+    # Обмеження ширини трейлінг-стопа: ATR для трейлінгу не більше trail_atr_cap x медіана ATR(100).
+    # 0 = вимкнено. Захищає прибуток, коли волатильність вибухає (обвали/пампи).
+    trail_atr_cap: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -57,6 +60,7 @@ def add_indicators(df: pd.DataFrame, p: Params) -> pd.DataFrame:
     out = df.copy()
     out["ema"] = ema(out["close"], p.trend_len)
     out["atr"] = atr(out, p.atr_len)
+    out["atr_ref"] = out["atr"].rolling(100, min_periods=20).median()
     # канал за попередні N свічок (без поточної), щоб пробій був справжнім
     out["hi_entry"] = out["high"].rolling(p.entry_len).max().shift(1)
     out["lo_entry"] = out["low"].rolling(p.entry_len).min().shift(1)
@@ -98,6 +102,9 @@ def position_qty(equity: float, price: float, atr_value: float, p: Params) -> fl
 
 def trail_stop(side: int, current_stop: float, row: pd.Series, p: Params) -> float:
     """Трейлінг-стоп лише підтягується в бік прибутку."""
+    a = row["atr"]
+    if p.trail_atr_cap > 0 and not np.isnan(row.get("atr_ref", np.nan)):
+        a = min(a, p.trail_atr_cap * row["atr_ref"])
     if side > 0:
-        return max(current_stop, row["close"] - p.stop_atr * row["atr"])
-    return min(current_stop, row["close"] + p.stop_atr * row["atr"])
+        return max(current_stop, row["close"] - p.stop_atr * a)
+    return min(current_stop, row["close"] + p.stop_atr * a)
