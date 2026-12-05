@@ -230,7 +230,23 @@ def main():
                          testnet=testnet)
     if args.check:
         raise SystemExit(0 if preflight(client) else 1)
-    bot = Bot(client, dry_run=not args.live, notifier=telegram_notifier())
+    global MAX_DRAWDOWN
+    params = PARAMS
+    # Налаштування ризику без зміни коду (див. risk_sweep.py для діапазонів):
+    #   BOT_RISK=5          ризик на угоду, % (за замовчуванням 2)
+    #   BOT_MAX_LEVERAGE=2  стеля плеча
+    #   BOT_MAX_DRAWDOWN=25 аварійна зупинка нових угод при такій просадці, %
+    if os.environ.get("BOT_RISK"):
+        params = Params(**{**params.to_dict(), "risk_per_trade": float(os.environ["BOT_RISK"]) / 100})
+    if os.environ.get("BOT_MAX_LEVERAGE"):
+        params = Params(**{**params.to_dict(), "max_leverage": float(os.environ["BOT_MAX_LEVERAGE"])})
+    if os.environ.get("BOT_MAX_DRAWDOWN"):
+        MAX_DRAWDOWN = float(os.environ["BOT_MAX_DRAWDOWN"]) / 100
+    if params.risk_per_trade > 0.10:
+        log.warning("!!! Ризик %.0f%% на угоду: висока ймовірність втратити більшу частину рахунку", params.risk_per_trade * 100)
+    log.info("Ризик на угоду %.1f%%, стеля плеча %gx, аварійна зупинка при просадці %.0f%%",
+             params.risk_per_trade * 100, params.max_leverage, MAX_DRAWDOWN * 100)
+    bot = Bot(client, params=params, dry_run=not args.live, notifier=telegram_notifier())
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
 
