@@ -470,3 +470,19 @@ def test_guards_veto_entry_and_tighten_stop():
     assert any(a["action"] == "guard_stop" for a in acts)
     assert [g.name for g in build_guards("volatility:2.5:0.5,market:100,shock,drawdown")] == \
         ["volatility", "market", "shock", "drawdown"]
+
+
+def test_threat_guard_detects_dangerous_news():
+    from guards import ThreatGuard, threat_score
+    calm = ["Bitcoin ETF inflows rise for third day", "Ethereum developers schedule upgrade"]
+    scary = ["Binance halts withdrawals after $400M hack", "Quantum computer could break encryption of Bitcoin, researchers say"]
+    assert threat_score(calm)[0] == 0
+    sc, hits = threat_score(scary)
+    assert sc >= 10 and len(hits) == 2
+    fc = FakeClient(make_df(BREAKOUT))
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None,
+               guards=[ThreatGuard(source=lambda: scary)]).step()
+    assert any(a["action"] == "skip_guard" for a in acts)
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None,
+               guards=[ThreatGuard(source=lambda: calm)]).step()
+    assert acts[-1]["action"] == "enter"
