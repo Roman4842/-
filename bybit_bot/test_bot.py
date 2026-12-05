@@ -1,0 +1,186 @@
+"""Тести: python -m pytest -q"""
+import hashlib
+import hmac
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+from backtest import load_csv, run_backtest, run_portfolio  # noqa: E402
+from bot import Bot, seconds_to_next_run  # noqa: E402
+from bybit_client import BybitClient, round_step, sign  # noqa: E402
+from strategy import Params, add_indicators, position_qty  # noqa: E402
+
+
+def make_df(closes, spread=0.01):
+    closes = np.asarray(closes, dtype=float)
+    idx = pd.date_range("2020-01-01", periods=len(closes), freq="D")
+    opens = np.r_[closes[0], closes[:-1]]
+    return pd.DataFrame({
+        "open": opens, "high": np.maximum(opens, closes) * (1 + spread),
+        "low": np.minimum(opens, closes) * (1 - spread), "close": closes, "volume": 1.0,
+    }, index=idx)
+
+
+P = Params(entry_len=10, exit_len=5, trend_len=20, atr_len=10, stop_atr=3.0)
+
+
+# ----------------------------------------------------------- індикатори / бектест
+def test_no_lookahead():
+    """Зміна майбутніх цін не повинна змінювати минулі індикатори і капітал."""
+    df = load_csv("data/BTCUSDT_1d.csv", start="2019-01-01", end="2021-01-01")
+    cut = 400
+    a = add_indicators(df, P).iloc[:cut]
+    df2 = df.copy()
+    df2.iloc[cut:, :4] *= 3.0
+    b = add_indicators(df2, P).iloc[:cut]
+    pd.testing.assert_frame_equal(a, b)
+    ea = run_backtest(df, P).equity.iloc[:cut]
+    eb = run_backtest(df2, P).equity.iloc[:cut]
+    pd.testing.assert_series_equal(ea, eb)
+
+
+def test_flat_market_no_trades_only_cash():
+    df = make_df([100.0] * 200, spread=0.0)
+    r = run_backtest(df, P, start_equity=1000)
+    assert r.trades == []
+    assert r.equity.iloc[-1] == pytest.approx(1000)
+
+
+def test_uptrend_long_profits_and_fees_charged():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 200, 100)]
+    df = make_df(closes)
+    r_free = run_backtest(df, P, fee=0, slippage=0, funding_per_8h=0)
+    r_cost = run_backtest(df, P)
+    assert r_free.trades and r_free.trades[0].side == 1
+    assert r_free.equity.iloc[-1] > 1000
+    assert r_cost.equity.iloc[-1] < r_free.equity.iloc[-1]  # витрати зменшують прибуток
+
+
+def test_gap_through_stop_fills_at_open():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 130, 15)]
+    df = make_df(closes)
+    gap_day = df.index[-1] + pd.Timedelta(days=1)
+    df.loc[gap_day] = [60.0, 61.0, 59.0, 60.0, 1.0]  # обвал з гепом
+    r = run_backtest(df, P, fee=0, slippage=0, funding_per_8h=0)
+    last = r.trades[-1]
+    assert last.reason == "stop"
+    assert last.exit_price == pytest.approx(60.0)  # гірша ціна, а не рівень стопу
+
+
+def test_position_size_respects_risk_and_leverage():
+    q = position_qty(1000, 100, 5, Params(stop_atr=2, risk_per_trade=0.01, max_leverage=10))
+    assert q * 2 * 5 == pytest.approx(10)  # ризик = 1% від 1000
+    q = position_qty(1000, 100, 0.01, Params(stop_atr=2, risk_per_trade=0.01, max_leverage=2))
+    assert q * 100 == pytest.approx(2000)  # обмеження плечем
+
+
+def test_strategy_profitable_out_of_sample():
+    """Регресійний тест: на даних 2023+ (не використовувались при підборі) прибуток є."""
+    from bot import PARAMS
+    data = {s: load_csv(f"data/{s}_1d.csv", start="2017-01-01") for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"]}
+    m = run_portfolio(data, PARAMS, start="2023-01-01").metrics()
+    assert m["total_return_%"] > 0 and m["profit_factor"] > 1.2 and m["max_dd_%"] > -20
+
+
+# ----------------------------------------------------------------------- клієнт
+def test_sign_matches_hmac():
+    assert sign("secret", "abc") == hmac.new(b"secret", b"abc", hashlib.sha256).hexdigest()
+
+
+def test_round_step():
+    assert round_step(0.123456, "0.001") == pytest.approx(0.123)
+    assert round_step(43123.77, "0.1") == pytest.approx(43123.7)
+    assert round_step(5, "1") == 5
+
+
+def test_klines_parsing_drops_open_candle():
+    class S:
+        def request(self, method, url, data=None, headers=None, timeout=None):
+            class R:
+                def raise_for_status(self): pass
+                def json(self):
+                    rows = [[str(1700000000000 + i * 86400000), "1", "2", "0.5", str(10 + i), "5", "0"] for i in range(3)]
+                    return {"retCode": 0, "result": {"list": rows[::-1]}}
+            return R()
+    df = BybitClient(session=S()).klines("BTCUSDT")
+    assert list(df["close"]) == [10.0, 11.0]  # відсортовано, остання (незакрита) відкинута
+
+
+def test_signed_request_headers():
+    captured = {}
+
+    class S:
+        def request(self, method, url, data=None, headers=None, timeout=None):
+            captured.update(headers=headers, data=data)
+            class R:
+                def raise_for_status(self): pass
+                def json(self): return {"retCode": 0, "result": {}}
+            return R()
+    c = BybitClient("KEY", "SECRET", session=S())
+    c.market_order("BTCUSDT", 1, 0.01, stop_loss=50000)
+    h = captured["headers"]
+    expect = sign("SECRET", h["X-BAPI-TIMESTAMP"] + "KEY" + "5000" + captured["data"])
+    assert h["X-BAPI-SIGN"] == expect
+    assert '"side":"Buy"' in captured["data"] and '"stopLoss":"50000"' in captured["data"]
+
+
+# -------------------------------------------------------------------------- бот
+class FakeClient:
+    def __init__(self, df, pos=None):
+        self.df, self.pos, self.orders, self.stops = df, pos or {"side": 0, "size": 0, "stop": None, "entry": 0}, [], []
+
+    def equity_usdt(self): return 3000.0
+    def klines(self, *a, **k): return self.df
+    def instrument(self, s): return {"qty_step": "0.001", "min_qty": 0.001, "tick": "0.1"}
+    def position(self, s): return self.pos
+    def set_leverage(self, *a): pass
+    def market_order(self, *a, **k): self.orders.append((a, k))
+    def set_stop(self, s, p): self.stops.append(p)
+
+
+def test_bot_enters_long_on_breakout():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
+    fc = FakeClient(make_df(closes))
+    bot = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False)
+    acts = bot.step()
+    assert acts[0]["action"] == "enter" and acts[0]["side"] == 1
+    (sym, side, qty), kw = fc.orders[0]
+    assert side == 1 and qty > 0 and kw["stop_loss"] < 120
+
+
+def test_bot_dry_run_sends_nothing():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
+    fc = FakeClient(make_df(closes))
+    Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True).step()
+    assert fc.orders == [] and fc.stops == []
+
+
+def test_bot_trails_stop_up_only():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 150, 30)]
+    fc = FakeClient(make_df(closes), pos={"side": 1, "size": 1.0, "stop": 90.0, "entry": 110})
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    assert acts[0]["action"] == "trail_stop" and fc.stops[0] > 90
+    fc2 = FakeClient(make_df(closes), pos={"side": 1, "size": 1.0, "stop": 149.0, "entry": 110})
+    acts = Bot(fc2, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    assert acts[0]["action"] == "hold" and fc2.stops == []
+
+
+def test_bot_exits_long_on_channel_break():
+    closes = np.r_[np.full(40, 100.0), np.linspace(100, 150, 30), [120.0]]
+    fc = FakeClient(make_df(closes), pos={"side": 1, "size": 2.0, "stop": 100.0, "entry": 110})
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    assert acts[0]["action"] == "exit"
+    (sym, side, qty), kw = fc.orders[0]
+    assert side == -1 and qty == 2.0 and kw["reduce_only"] is True
+
+
+def test_next_run_time():
+    from datetime import datetime, timezone
+    now = datetime(2026, 1, 1, 23, 0, tzinfo=timezone.utc)
+    assert seconds_to_next_run(now) == pytest.approx(3600 + 120)

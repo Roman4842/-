@@ -1,0 +1,143 @@
+"""Мінімальний клієнт Bybit API v5 (USDT-перпетуали, category=linear).
+
+Без сторонніх SDK — лише requests. Підпис запитів: HMAC-SHA256 від
+timestamp + api_key + recv_window + (query string | JSON body).
+Документація: https://bybit-exchange.github.io/docs/v5/intro
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+from decimal import Decimal, ROUND_DOWN
+from urllib.parse import urlencode
+
+import pandas as pd
+import requests
+
+MAINNET = "https://api.bybit.com"
+TESTNET = "https://api-testnet.bybit.com"
+
+
+class BybitError(RuntimeError):
+    def __init__(self, code: int, msg: str):
+        super().__init__(f"Bybit error {code}: {msg}")
+        self.code = code
+
+
+def sign(secret: str, payload: str) -> str:
+    return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+def round_step(value: float, step: str | float) -> float:
+    """Округлення ВНИЗ до кроку біржі (qtyStep / tickSize)."""
+    st = Decimal(str(step))
+    return float((Decimal(str(value)) / st).to_integral_value(rounding=ROUND_DOWN) * st)
+
+
+class BybitClient:
+    def __init__(self, api_key: str = "", api_secret: str = "", testnet: bool = True,
+                 recv_window: int = 5000, session: requests.Session | None = None):
+        self.key = api_key
+        self.secret = api_secret
+        self.base = TESTNET if testnet else MAINNET
+        self.recv_window = str(recv_window)
+        self.s = session or requests.Session()
+
+    # ------------------------------------------------------------------ http
+    def _request(self, method: str, path: str, params: dict | None = None, auth: bool = False) -> dict:
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        headers = {"Content-Type": "application/json"}
+        url = self.base + path
+        if method == "GET":
+            payload = urlencode(params)
+            if payload:
+                url += "?" + payload
+            body = None
+        else:
+            payload = json.dumps(params, separators=(",", ":"))
+            body = payload
+        if auth:
+            if not self.key or not self.secret:
+                raise BybitError(-1, "API ключі не задані (BYBIT_API_KEY / BYBIT_API_SECRET)")
+            ts = str(int(time.time() * 1000))
+            headers.update({
+                "X-BAPI-API-KEY": self.key,
+                "X-BAPI-TIMESTAMP": ts,
+                "X-BAPI-RECV-WINDOW": self.recv_window,
+                "X-BAPI-SIGN": sign(self.secret, ts + self.key + self.recv_window + payload),
+            })
+        for attempt in range(4):
+            try:
+                r = self.s.request(method, url, data=body, headers=headers, timeout=15)
+                r.raise_for_status()
+                data = r.json()
+                break
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** attempt)
+        if data.get("retCode") != 0:
+            raise BybitError(data.get("retCode"), data.get("retMsg", ""))
+        return data["result"]
+
+    # ---------------------------------------------------------------- market
+    def klines(self, symbol: str, interval: str = "D", limit: int = 300) -> pd.DataFrame:
+        """Повертає ЛИШЕ закриті свічки, від старої до нової."""
+        res = self._request("GET", "/v5/market/kline", {
+            "category": "linear", "symbol": symbol, "interval": interval, "limit": limit})
+        rows = res["list"]  # від нової до старої; [start, o, h, l, c, volume, turnover]
+        df = pd.DataFrame(rows, columns=["start", "open", "high", "low", "close", "volume", "turnover"])
+        df["timestamp"] = pd.to_datetime(df["start"].astype("int64"), unit="ms", utc=True)
+        df = df.set_index("timestamp").sort_index()[["open", "high", "low", "close", "volume"]].astype(float)
+        return df.iloc[:-1]  # остання свічка ще формується
+
+    def instrument(self, symbol: str) -> dict:
+        res = self._request("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
+        info = res["list"][0]
+        return {
+            "qty_step": info["lotSizeFilter"]["qtyStep"],
+            "min_qty": float(info["lotSizeFilter"]["minOrderQty"]),
+            "tick": info["priceFilter"]["tickSize"],
+        }
+
+    # --------------------------------------------------------------- account
+    def equity_usdt(self) -> float:
+        res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"}, auth=True)
+        return float(res["list"][0]["totalEquity"])
+
+    def position(self, symbol: str) -> dict:
+        """{'side': +1/-1/0, 'size': float, 'stop': float|None, 'entry': float}"""
+        res = self._request("GET", "/v5/position/list", {"category": "linear", "symbol": symbol}, auth=True)
+        for p in res["list"]:
+            size = float(p.get("size") or 0)
+            if size > 0:
+                sl = float(p["stopLoss"]) if p.get("stopLoss") not in (None, "", "0") else None
+                return {"side": 1 if p["side"] == "Buy" else -1, "size": size,
+                        "stop": sl, "entry": float(p["avgPrice"])}
+        return {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
+
+    def set_leverage(self, symbol: str, lev: float) -> None:
+        try:
+            self._request("POST", "/v5/position/set-leverage", {
+                "category": "linear", "symbol": symbol,
+                "buyLeverage": str(lev), "sellLeverage": str(lev)}, auth=True)
+        except BybitError as e:
+            if e.code != 110043:  # «плече не змінилось» — не помилка
+                raise
+
+    def market_order(self, symbol: str, side: int, qty: float, stop_loss: float | None = None,
+                     reduce_only: bool = False) -> dict:
+        return self._request("POST", "/v5/order/create", {
+            "category": "linear", "symbol": symbol,
+            "side": "Buy" if side > 0 else "Sell",
+            "orderType": "Market", "qty": str(qty),
+            "stopLoss": str(stop_loss) if stop_loss else None,
+            "reduceOnly": reduce_only, "positionIdx": 0,
+        }, auth=True)
+
+    def set_stop(self, symbol: str, stop_loss: float) -> dict:
+        return self._request("POST", "/v5/position/trading-stop", {
+            "category": "linear", "symbol": symbol, "stopLoss": str(stop_loss),
+            "tpslMode": "Full", "positionIdx": 0}, auth=True)
