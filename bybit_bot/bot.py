@@ -52,7 +52,8 @@ class Bot:
                  state_file: str | None = "bot_state.json", notifier=None,
                  allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
                  mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
-                 sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0):
+                 sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
+                 guards: list | None = None):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -65,6 +66,7 @@ class Bot:
         self.sizing = sizing                  # "risk" (ризик до стопу) | "margin" (як повзунок Bybit)
         # «теплова» межа черепах: сумарний ризик усіх позицій до стопів ≤ max_heat × капітал (0 = вимк.)
         self.max_heat = max_heat
+        self.guards = guards or []             # захисні агенти (guards.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
@@ -211,7 +213,13 @@ class Bot:
                     self._verify(sym, expect_side=0)
                 return self._act("exit", symbol=sym, side=side, qty=pos["size"], price=row["close"])
             cur = pos["stop"] if pos["stop"] else row["close"] - side * self.p.stop_atr * row["atr"]
-            new_stop = round_step(trail_stop(side, cur, row, self.p), inst["tick"])
+            target = trail_stop(side, cur, row, self.p)
+            for g in self.guards:
+                gs = g.stop(sym, d, side, target, self)
+                if gs is not None and side * (gs - target) > 0 and side * (row["close"] - gs) > 0:
+                    target = gs
+                    self._act("guard_stop", symbol=sym, guard=g.name, stop=round(gs, 6))
+            new_stop = round_step(target, inst["tick"])
             better = (side > 0 and new_stop > cur) or (side < 0 and new_stop < cur) or pos["stop"] is None
             if better:
                 if not self.dry:
@@ -230,6 +238,11 @@ class Bot:
         mult = self._mult[0] if sig > 0 else self._mult[1]
         if mult <= 0:
             return self._act("skip_agents", symbol=sym, side=sig)
+        for g in self.guards:
+            m = g.entry(sym, d, sig, self)
+            if m <= 0:
+                return self._act("skip_guard", symbol=sym, side=sig, guard=g.name)
+            mult *= m
         price = row["close"]
         stop_dist = self.p.stop_atr * row["atr"]
         qty = round_step(position_qty(capital, price, row["atr"], self.p) * mult, inst["qty_step"])
@@ -416,7 +429,11 @@ def main():
               margin_pct=float(os.environ.get("BOT_MARGIN_PCT", "10")) / 100,
               # у режимі повзунка ліміт 20% обов'язковий за замовчуванням: без нього 11 монет × 25x = ліквідація
               max_heat=float(os.environ.get("BOT_MAX_HEAT", "20" if os.environ.get("BOT_MARGIN_PCT") else "0")) / 100,
-              always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")))
+              always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")),
+              guards=__import__("guards").build_guards(os.environ.get("BOT_GUARDS", "")))
+    if bot.guards:
+        log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
+                 ", ".join(g.name for g in bot.guards))
     if bot.sizing == "margin":
         lev = params.max_leverage
         log.info("Розмір угоди як повзунок Bybit: %.0f%% доступного балансу × %gx = позиція %.1fx від балансу; "

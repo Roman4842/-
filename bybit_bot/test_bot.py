@@ -449,3 +449,24 @@ def test_heat_cap_limits_total_risk_like_turtles():
     eq = fc.equity_usdt()
     assert capped["qty"] < free["qty"]
     assert capped["qty"] * (capped["price"] - capped["stop"]) <= 0.05 * eq * 1.03  # +округлення стопу до тіку
+
+
+def test_guards_veto_entry_and_tighten_stop():
+    from guards import Guard, build_guards
+
+    class No(Guard):
+        name = "no"
+        def entry(self, *a): return 0.0
+    fc = FakeClient(make_df(BREAKOUT))
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, guards=[No()]).step()
+    assert acts[0]["action"] == "skip_guard"
+
+    class Tight(Guard):
+        name = "tight"
+        def stop(self, sym, d, side, stop, bot): return d.iloc[-1]["close"] - side * 0.01
+    pos = {"side": 1, "size": 1.0, "stop": 50.0, "entry": 100.0}
+    fc = FakeClient(make_df(BREAKOUT), pos=pos)
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, guards=[Tight()]).step()
+    assert any(a["action"] == "guard_stop" for a in acts)
+    assert [g.name for g in build_guards("volatility:2.5:0.5,market:100,shock,drawdown")] == \
+        ["volatility", "market", "shock", "drawdown"]
