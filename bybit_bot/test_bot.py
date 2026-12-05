@@ -550,3 +550,36 @@ def test_volume_mode_skips_weak_breakout():
     b = Bot(C(h), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
             vol_min_body=2.05, vol_min_brk=1.02)
     assert b.step()[0]["action"] in ("flat", "skip_weak")
+
+
+def test_self_learning_picks_params_once_per_month(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import learner
+    idx = pd.date_range("2026-01-01", periods=200, freq="h")
+    close = np.linspace(100, 110, 200)
+    h = pd.DataFrame({"open": close, "high": close + 0.2, "low": close - 0.3, "close": close, "volume": 1.0}, index=idx)
+    d = pd.DataFrame({"open": 1, "high": 1, "low": 1, "close": np.linspace(50, 110, 150), "volume": 1},
+                     index=pd.date_range("2025-08-01", periods=150, freq="D"))
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            return h if interval == "60" else d
+    calls = []
+    monkeypatch.setattr(learner, "choose", lambda frames, months, **kw: calls.append(months) or ((72, 4.0, 1.39, 0.53), 12.5, 30))
+    b = Bot(C(h), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume", learn_months=6)
+    acts = b.step()
+    assert acts[0]["action"] == "learn" and acts[0]["vol_n"] == 72 and acts[0]["month"] == "2026-01"
+    assert (b.vol_n, b.vol_mult, b.vol_min_body, b.vol_min_brk) == (72, 4.0, 1.39, 0.53)
+    b.state["last_bar"] = {}
+    b.step()
+    assert calls == [6]          # у тому ж місяці не перенавчається
+
+
+def test_learner_choose_uses_only_past_and_min_trades():
+    import learner
+    import intraday as it
+    df = it.load_h("BTCUSDT")
+    df = df[df.index < "2024-07-01"]
+    g, tot, cnt = learner.choose({"BTCUSDT": df}, 6)
+    assert g in learner.GRID and cnt >= learner.MIN_TRADES

@@ -55,7 +55,8 @@ class Bot:
                  sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
                  guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5,
                  vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
-                 vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0):
+                 vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0,
+                 learn_months: int = 0):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -76,6 +77,8 @@ class Bot:
         self.vol_n, self.vol_mult, self.vol_stop_atr, self.vol_hours = vol_n, vol_mult, vol_stop_atr, vol_hours
         # фільтр «імпульсу»: тіло свічки пробою ≥ vol_min_body×ATR, закриття за рівнем ≥ vol_min_brk×ATR
         self.vol_min_body, self.vol_min_brk = vol_min_body, vol_min_brk
+        # самонавчання (learner.py): щомісяця підбирати vol_n/vol_mult/фільтр на останніх learn_months місяцях
+        self.learn_months = learn_months
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
@@ -106,7 +109,7 @@ class Bot:
         rec = {"action": kind, **kw}
         self.actions.append(rec)
         log.info("%s%s", "[DRY] " if self.dry else "", json.dumps(rec, default=str))
-        if kind in ("enter", "exit", "halt", "error", "agents"):
+        if kind in ("enter", "exit", "halt", "error", "agents", "learn"):
             self.notify(("[DRY] " if self.dry else "") + json.dumps(rec, default=str, ensure_ascii=False))
         return rec
 
@@ -160,6 +163,8 @@ class Bot:
                 if ps["side"] and ps["stop"]:
                     px = ps["entry"]
                     self._open_risk += ps["size"] * max(0.0, ps["side"] * (px - ps["stop"]))
+        if self.mode == "volume" and self.learn_months:
+            self._learn()
         per_symbol = equity / len(self.symbols)
         log.info("Капітал %.2f USDT, на монету %.2f, просадка %.1f%%", equity, per_symbol, dd * 100)
         for sym in self.symbols:
@@ -170,6 +175,32 @@ class Bot:
                 self._act("error", symbol=sym, error=str(e))
         self._save_state()
         return self.actions
+
+    def _learn(self):
+        """Раз на календарний місяць: перебрати налаштування на минулих даних і взяти найкращі."""
+        import learner
+        now = self.c.klines(self.symbols[0], "60", limit=2).index[-1]
+        month = now.strftime("%Y-%m")
+        lp = self.state.get("learned")
+        if lp and lp.get("month") == month:
+            self.vol_n, self.vol_mult, self.vol_min_body, self.vol_min_brk = int(lp["params"][0]), *lp["params"][1:]
+            return
+        hours = (self.learn_months + 3) * 31 * 24
+        try:
+            frames = {s: learner.history(self.c, s, hours) for s in self.symbols}
+        except BybitError as e:
+            return self._act("learn_error", error=str(e))
+        best = learner.choose(frames, self.learn_months, be_r=self.vol_be_r, stop_atr=self.vol_stop_atr,
+                              max_bars=self.vol_hours)
+        if best is None:
+            self._act("learn_skip", month=month)
+            params = [self.vol_n, self.vol_mult, self.vol_min_body, self.vol_min_brk]
+        else:
+            params = list(best[0])
+            self._act("learn", month=month, vol_n=params[0], vol_mult=params[1], min_body=params[2],
+                      min_brk=params[3], past_R=round(best[1], 1), past_trades=best[2])
+        self.vol_n, self.vol_mult, self.vol_min_body, self.vol_min_brk = int(params[0]), *params[1:]
+        self.state["learned"] = {"month": month, "params": params}
 
     def _handle_always(self, sym: str, capital: float, df: pd.DataFrame):
         """Режим «завжди в ринку»: поки EMA(fast) > EMA(slow) — тримаємо лонг на always_lev
@@ -549,7 +580,8 @@ def main():
               vol_mult=float(os.environ.get("BOT_VOLUME_MULT", "3")),
               vol_be_r=float(os.environ.get("BOT_BREAKEVEN_R", "1")),
               vol_min_body=float(os.environ.get("BOT_MIN_BODY_ATR", "2.05")),   # фільтр імпульсу (diagnose_volume.py)
-              vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")))
+              vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")),
+              learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")))   # 0 = вимк. (research_adaptive.py)
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))

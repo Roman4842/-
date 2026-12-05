@@ -102,6 +102,26 @@ class BybitClient:
         df = df.set_index("timestamp").sort_index()[["open", "high", "low", "close", "volume"]].astype(float)
         return df.iloc[:-1]  # остання свічка ще формується
 
+    def klines_history(self, symbol: str, interval: str = "60", bars: int = 9000) -> pd.DataFrame:
+        """Довга історія закритих свічок: Bybit віддає ≤1000 за запит, тож гортаємо назад через end."""
+        parts, end = [], None
+        while sum(len(p) for p in parts) < bars:
+            q = {"category": "linear", "symbol": symbol, "interval": interval, "limit": 1000}
+            if end is not None:
+                q["end"] = end
+            rows = self._request("GET", "/v5/market/kline", q)["list"]
+            if not rows:
+                break
+            df = pd.DataFrame(rows, columns=["start", "open", "high", "low", "close", "volume", "turnover"])
+            parts.append(df)
+            end = int(df["start"].astype("int64").min()) - 1
+            if len(rows) < 1000:
+                break
+        df = pd.concat(parts).drop_duplicates("start")
+        df["timestamp"] = pd.to_datetime(df["start"].astype("int64"), unit="ms", utc=True)
+        df = df.set_index("timestamp").sort_index()[["open", "high", "low", "close", "volume"]].astype(float)
+        return df.iloc[:-1].tail(bars)
+
     def instrument(self, symbol: str) -> dict:
         res = self._request("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
         info = res["list"][0]
