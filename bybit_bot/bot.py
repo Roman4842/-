@@ -153,8 +153,9 @@ class Bot:
             return self._act("skip_funding", symbol=sym, side=sig, funding=funding)
         price = row["close"]
         qty = round_step(position_qty(capital, price, row["atr"], self.p), inst["qty_step"])
-        if qty < inst["min_qty"]:
-            return self._act("skip_small", symbol=sym, qty=qty, min_qty=inst["min_qty"])
+        if qty < inst["min_qty"] or qty * price < inst.get("min_notional", 5.0):
+            return self._act("skip_small", symbol=sym, qty=qty, min_qty=inst["min_qty"],
+                             notional=round(qty * price, 2))
         stop = round_step(price - sig * self.p.stop_atr * row["atr"], inst["tick"])
         if not self.dry:
             self.c.set_leverage(sym, self.p.max_leverage)
@@ -265,7 +266,9 @@ def main():
         log.warning("!!! Ризик %.0f%% на угоду: висока ймовірність втратити більшу частину рахунку", params.risk_per_trade * 100)
     log.info("Ризик на угоду %.1f%%, стеля плеча %gx, аварійна зупинка при просадці %.0f%%",
              params.risk_per_trade * 100, params.max_leverage, MAX_DRAWDOWN * 100)
-    bot = Bot(client, params=params, dry_run=not args.live, notifier=telegram_notifier())
+    symbols = [s.strip().upper() for s in os.environ.get("BOT_SYMBOLS", ",".join(SYMBOLS)).split(",") if s.strip()]
+    log.info("Монети: %s", ", ".join(symbols))
+    bot = Bot(client, symbols=symbols, params=params, dry_run=not args.live, notifier=telegram_notifier())
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
 

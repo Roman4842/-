@@ -108,6 +108,7 @@ class BybitClient:
         return {
             "qty_step": info["lotSizeFilter"]["qtyStep"],
             "min_qty": float(info["lotSizeFilter"]["minOrderQty"]),
+            "min_notional": float(info["lotSizeFilter"].get("minNotionalValue") or 5.0),
             "tick": info["priceFilter"]["tickSize"],
         }
 

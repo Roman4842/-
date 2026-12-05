@@ -18,11 +18,16 @@ from backtest import FUNDING_PER_8H, SLIPPAGE, TAKER_FEE, Trade
 class SimExchange:
     def __init__(self, data: dict[str, pd.DataFrame], equity: float = 1000.0,
                  fee=TAKER_FEE, slippage=SLIPPAGE, funding_per_8h=FUNDING_PER_8H,
-                 qty_step="0.000001", tick="0.0001", min_qty=0.0):
+                 qty_step="0.000001", tick="0.0001", min_qty=0.0, specs: dict | None = None,
+                 mmr: float = 0.005):
         self.data = data
         self.cash = equity
         self.fee, self.slip, self.funding = fee, slippage, funding_per_8h * 3  # 3 виплати на добу
         self.qty_step, self.tick, self.min_qty = qty_step, tick, min_qty
+        self.specs = specs or {}   # {symbol: {"qty_step","min_qty","tick","min_notional"}}
+        self.mmr = mmr
+        self.liquidated = False
+        self.skipped_small = 0
         self.t: pd.Timestamp | None = None
         self.pos = {s: {"side": 0, "size": 0.0, "stop": None, "entry": 0.0} for s in data}
         self.orders: list[tuple] = []     # чекають відкриття наступної свічки
@@ -36,7 +41,8 @@ class SimExchange:
         return df[df.index <= self.t].tail(limit)
 
     def instrument(self, symbol):
-        return {"qty_step": self.qty_step, "min_qty": self.min_qty, "tick": self.tick}
+        return self.specs.get(symbol, {"qty_step": self.qty_step, "min_qty": self.min_qty,
+                                       "tick": self.tick, "min_notional": 0.0})
 
     def equity_usdt(self):
         return self.cash + sum(self._unreal(s) for s in self.pos)
@@ -51,6 +57,10 @@ class SimExchange:
         pass
 
     def market_order(self, symbol, side, qty, stop_loss=None, reduce_only=False):
+        sp = self.instrument(symbol)
+        if not reduce_only and (qty < sp["min_qty"] or qty * self._last_close(symbol) < sp.get("min_notional", 0)):
+            from bybit_client import BybitError
+            raise BybitError(110094, "order below minimum")  # як справжня біржа
         self.orders.append((symbol, side, qty, stop_loss, reduce_only))
         return {"orderId": f"sim-{len(self.orders)}"}
 
@@ -106,6 +116,17 @@ class SimExchange:
                 f = p["size"] * c * self.funding
                 self.cash -= f
                 self.open_tr[sym].pnl -= f
+        # ліквідація (cross margin): найгірша ціна свічки нижче підтримувальної маржі
+        openp = [s for s, p in self.pos.items() if p["side"] and t in self.data[s].index]
+        if openp:
+            worst = {s: (self.data[s].loc[t, "low"] if self.pos[s]["side"] > 0 else self.data[s].loc[t, "high"]) for s in openp}
+            w_eq = self.cash + sum(self.pos[s]["side"] * self.pos[s]["size"] * (worst[s] - self.pos[s]["entry"]) for s in openp)
+            if w_eq <= self.mmr * sum(self.pos[s]["size"] * worst[s] for s in openp):
+                self.liquidated = True
+                for s in openp:
+                    tr = self.open_tr.pop(s); tr.exit_time, tr.reason = t, "LIQUIDATION"; self.trades.append(tr)
+                    self.pos[s] = {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
+                self.cash = 0.0
         self.equity_curve[t] = self.equity_usdt()
 
 
