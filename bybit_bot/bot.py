@@ -236,12 +236,31 @@ def main():
     #   BOT_RISK=5          ризик на угоду, % (за замовчуванням 2)
     #   BOT_MAX_LEVERAGE=2  стеля плеча
     #   BOT_MAX_DRAWDOWN=25 аварійна зупинка нових угод при такій просадці, %
+    # Готові профілі (див. max_sweep.py — дані 2018–2026 з реальною ліквідацією):
+    #   min        1%  ризику, плече 2x   ~+5%/рік,  просадки до ~-5%
+    #   safe       2%  (за замовчуванням) ~+8%/рік,  до ~-9%
+    #   moderate   5%  плече 5x           ~+20%/рік, до ~-20%
+    #   aggressive 10% плече 10x          ~+40%/рік, до ~-36%
+    #   max        20% плече 10x          найбільше зростання на 2023–26; просадки до ~-60%
+    # Ризик понад 20% на свіжих даних дає МЕНШЕ грошей (50% — збиток), тож профілю вище немає.
+    PROFILES = {"min": (1, 2, 10), "safe": (2, 2, 25), "moderate": (5, 5, 35),
+                "aggressive": (10, 10, 50), "max": (20, 10, 75)}
+    prof = os.environ.get("BOT_PROFILE", "").lower()
+    if prof:
+        if prof not in PROFILES:
+            raise SystemExit(f"Невідомий BOT_PROFILE={prof}. Варіанти: {', '.join(PROFILES)}")
+        r_, l_, dd_ = PROFILES[prof]
+        params = Params(**{**params.to_dict(), "risk_per_trade": r_ / 100, "max_leverage": l_})
+        MAX_DRAWDOWN = dd_ / 100
+        log.info("Профіль %s", prof)
     if os.environ.get("BOT_RISK"):
         params = Params(**{**params.to_dict(), "risk_per_trade": float(os.environ["BOT_RISK"]) / 100})
     if os.environ.get("BOT_MAX_LEVERAGE"):
         params = Params(**{**params.to_dict(), "max_leverage": float(os.environ["BOT_MAX_LEVERAGE"])})
     if os.environ.get("BOT_MAX_DRAWDOWN"):
         MAX_DRAWDOWN = float(os.environ["BOT_MAX_DRAWDOWN"]) / 100
+    if params.risk_per_trade > 0.20:
+        log.warning("!!! Ризик понад 20%%: у тестах 2023–26 це давало МЕНШЕ прибутку, ніж 20%%, а 50%% — збиток")
     if params.risk_per_trade > 0.10:
         log.warning("!!! Ризик %.0f%% на угоду: висока ймовірність втратити більшу частину рахунку", params.risk_per_trade * 100)
     log.info("Ризик на угоду %.1f%%, стеля плеча %gx, аварійна зупинка при просадці %.0f%%",

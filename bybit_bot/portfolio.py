@@ -44,7 +44,10 @@ def run_multi(
     fee: float = TAKER_FEE,
     slippage: float = SLIPPAGE,
     funding_per_8h: float = FUNDING_PER_8H,
+    mmr: float = 0.005,
 ) -> Result:
+    """mmr — підтримувальна маржа Bybit (~0.5% номіналу): якщо в найгірший момент
+    свічки капітал (cross margin) падає нижче неї — ліквідація всього рахунку."""
     funding_per_bar = funding_per_8h * bar_hours / 8.0
     ind = {}
     for i, s in enumerate(sleeves):
@@ -85,6 +88,8 @@ def run_multi(
         side[i], qty[i] = 0, 0.0
 
     prev_rows: dict[int, dict] = {}
+    worst = np.full(n, np.nan)
+    liquidated = False
     for t in dates:
         if not started and t >= pd.Timestamp(start):
             started = True
@@ -123,7 +128,19 @@ def run_multi(
                 cash -= f
                 open_trade[i].pnl -= f
             last_close[i] = c
+            worst[i] = h if side[i] < 0 else l
 
+        # найгірший момент свічки для всіх відкритих позицій одночасно (консервативно)
+        openi = [i for i in range(n) if side[i] != 0]
+        wpx = {i: (worst[i] if i in active else last_close[i]) for i in openi}
+        w_eq = cash + sum(side[i] * qty[i] * (wpx[i] - entry[i]) for i in openi)
+        if openi and w_eq <= mmr * sum(qty[i] * wpx[i] for i in openi):
+            liquidated = True
+            for i in openi:
+                side[i], qty[i] = 0, 0.0
+                tr = open_trade[i]; tr.exit_time, tr.reason = t, "LIQUIDATION"; tr.pnl = -abs(tr.pnl) - 1
+                trades.append(tr); open_trade[i] = None
+            cash = 0.0
         equity = cash + sum(side[i] * qty[i] * (last_close[i] - entry[i]) for i in range(n) if side[i] != 0)
         if equity <= 0:
             eq_vals.append(0.0)
@@ -148,5 +165,7 @@ def run_multi(
         if side[i] != 0:
             close(i, last_close[i], eq_idx[-1], "end")
     if eq_vals:
-        eq_vals[-1] = cash
-    return Result(pd.Series(eq_vals, index=pd.DatetimeIndex(eq_idx)), trades)
+        eq_vals[-1] = max(cash, 0.0)
+    res = Result(pd.Series(eq_vals, index=pd.DatetimeIndex(eq_idx)), trades)
+    res.liquidated = liquidated
+    return res
