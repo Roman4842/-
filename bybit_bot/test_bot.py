@@ -421,3 +421,16 @@ def test_always_mode_enters_holds_and_exits():
     fc3 = FakeClient(make_df(down), pos={"side": 1, "size": 1.0, "stop": 80.0, "entry": 110})
     acts = Bot(fc3, symbols=["BTCUSDT"], dry_run=False, state_file=None, mode="always").step()
     assert acts[0]["action"] == "exit" and fc3.orders[0][1]["reduce_only"] is True
+
+
+def test_margin_sizing_like_bybit_slider():
+    class C(FakeClient):
+        def available_usdt(self): return 100.0
+    fc = C(make_df(BREAKOUT))
+    p = Params(**{**P.to_dict(), "max_leverage": 25})
+    acts = Bot(fc, symbols=["BTCUSDT"], params=p, dry_run=False, state_file=None,
+               sizing="margin", margin_pct=0.10).step()
+    a = acts[0]
+    assert a["action"] == "enter" and a["qty"] * a["price"] == pytest.approx(100 * 0.10 * 25, rel=0.01)
+    # стоп має бути ближче за ліквідацію (100/250 = 40% від ціни)
+    assert (a["price"] - a["stop"]) / a["price"] < 0.40

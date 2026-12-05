@@ -122,6 +122,12 @@ class BybitClient:
         res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"}, auth=True)
         return float(res["list"][0]["totalEquity"])
 
+    def available_usdt(self) -> float:
+        """Доступний баланс (як «Доступно» в застосунку Bybit)."""
+        res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"}, auth=True)
+        acc = res["list"][0]
+        return float(acc.get("totalAvailableBalance") or acc["totalEquity"])
+
     def position(self, symbol: str) -> dict:
         """{'side': +1/-1/0, 'size': float, 'stop': float|None, 'entry': float}"""
         res = self._request("GET", "/v5/position/list", {"category": "linear", "symbol": symbol}, auth=True)

@@ -46,6 +46,10 @@ class SimExchange:
         return self.specs.get(symbol, {"qty_step": self.qty_step, "min_qty": self.min_qty,
                                        "tick": self.tick, "min_notional": 0.0})
 
+    def available_usdt(self):
+        used = sum(p["size"] * self._last_close(s) / self.lev.get(s, 1.0) for s, p in self.pos.items() if p["side"])
+        return max(0.0, self.equity_usdt() - used)
+
     def equity_usdt(self):
         return self.cash + sum(self._unreal(s) for s in self.pos)
 
@@ -137,6 +141,12 @@ class SimExchange:
                     tr = self.open_tr.pop(s); tr.exit_time, tr.reason = t, "LIQUIDATION"; self.trades.append(tr)
                     self.pos[s] = {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
                 self.cash = 0.0
+        if self.equity_usdt() <= 0:          # біржа не дає балансу піти в мінус: це ліквідація
+            for sym_ in [x for x, p in self.pos.items() if p["side"]]:
+                tr = self.open_tr.pop(sym_); tr.exit_time, tr.reason = t, "LIQUIDATION"; self.trades.append(tr)
+                self.pos[sym_] = {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
+            self.cash = 0.0
+            self.liquidated = True
         self.equity_curve[t] = self.equity_usdt()
 
 

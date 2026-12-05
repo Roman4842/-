@@ -51,7 +51,8 @@ class Bot:
     def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
                  state_file: str | None = "bot_state.json", notifier=None,
                  allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
-                 mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10):
+                 mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
+                 sizing: str = "risk", margin_pct: float = 0.10):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -61,6 +62,8 @@ class Bot:
         self.use_limit = use_limit               # вхід лімітним (maker), потім ринковим
         self._equity = 0.0
         self._open_risk = 0.0
+        self.sizing = sizing                  # "risk" (ризик до стопу) | "margin" (як повзунок Bybit)
+        self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
         self.coord = coordinator              # агенти (страх/жадібність, новини); None = без них
@@ -228,6 +231,18 @@ class Bot:
         price = row["close"]
         stop_dist = self.p.stop_atr * row["atr"]
         qty = round_step(position_qty(capital, price, row["atr"], self.p) * mult, inst["qty_step"])
+        if self.sizing == "margin":
+            # як повзунок у застосунку Bybit: margin_pct% доступного балансу × плече
+            avail = self.c.available_usdt() if hasattr(self.c, "available_usdt") else self._equity
+            notional = avail * self.margin_pct * self.p.max_leverage * mult
+            qty = round_step(notional / price, inst["qty_step"])
+            # крос-маржа: приблизна відстань до ліквідації = вільний баланс / номінал.
+            # Якщо стоп стратегії далі — ставимо стоп на 80% шляху до ліквідації,
+            # щоб закритись стопом, а не ліквідацією (з її комісією).
+            if qty > 0:
+                liq_dist = price * (avail / (qty * price) - 0.005)
+                if stop_dist > 0.8 * liq_dist:
+                    stop_dist = max(0.8 * liq_dist, price * 0.002)
         min_notional = inst.get("min_notional", 5.0)
         # найменший ордер, який прийме біржа
         step = float(inst["qty_step"])
@@ -387,7 +402,17 @@ def main():
     log.info("Монети: %s", ", ".join(symbols))
     bot = Bot(client, symbols=symbols, params=params, dry_run=not args.live, notifier=telegram_notifier(),
               coordinator=build_coordinator(), mode=os.environ.get("BOT_MODE", "breakout"),
+              sizing="margin" if os.environ.get("BOT_MARGIN_PCT") else "risk",
+              margin_pct=float(os.environ.get("BOT_MARGIN_PCT", "10")) / 100,
               always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")))
+    if bot.sizing == "margin":
+        lev = params.max_leverage
+        log.info("Розмір угоди як повзунок Bybit: %.0f%% доступного балансу × %gx = позиція %.1fx від балансу; "
+                 "ліквідація приблизно при русі %.1f%% проти позиції",
+                 bot.margin_pct * 100, lev, bot.margin_pct * lev, 100 / max(bot.margin_pct * lev, 1e-9))
+        if bot.margin_pct * lev > 3:
+            log.warning("!!! Позиція %.1fx від балансу: денний рух BTC буває 5-10%% — висока ймовірність ліквідації",
+                        bot.margin_pct * lev)
     if bot.mode == "always":
         log.info("Режим ЗАВЖДИ В РИНКУ (EMA %d/%d, лише лонг), плече %gx", bot.always_fast, bot.always_slow, bot.always_lev)
         if bot.always_lev > 3:
