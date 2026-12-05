@@ -135,7 +135,9 @@ class FakeClient:
     def __init__(self, df, pos=None):
         self.df, self.pos, self.orders, self.stops = df, pos or {"side": 0, "size": 0, "stop": None, "entry": 0}, [], []
 
+    funding = 0.0001
     def equity_usdt(self): return 3000.0
+    def funding_rate(self, s): return self.funding
     def klines(self, *a, **k): return self.df
     def instrument(self, s): return {"qty_step": "0.001", "min_qty": 0.001, "tick": "0.1"}
     def position(self, s): return self.pos
@@ -147,7 +149,7 @@ class FakeClient:
 def test_bot_enters_long_on_breakout():
     closes = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
     fc = FakeClient(make_df(closes))
-    bot = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False)
+    bot = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None)
     acts = bot.step()
     assert acts[0]["action"] == "enter" and acts[0]["side"] == 1
     (sym, side, qty), kw = fc.orders[0]
@@ -157,24 +159,24 @@ def test_bot_enters_long_on_breakout():
 def test_bot_dry_run_sends_nothing():
     closes = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
     fc = FakeClient(make_df(closes))
-    Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True).step()
+    Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None).step()
     assert fc.orders == [] and fc.stops == []
 
 
 def test_bot_trails_stop_up_only():
     closes = np.r_[np.full(40, 100.0), np.linspace(100, 150, 30)]
     fc = FakeClient(make_df(closes), pos={"side": 1, "size": 1.0, "stop": 90.0, "entry": 110})
-    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None).step()
     assert acts[0]["action"] == "trail_stop" and fc.stops[0] > 90
     fc2 = FakeClient(make_df(closes), pos={"side": 1, "size": 1.0, "stop": 149.0, "entry": 110})
-    acts = Bot(fc2, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    acts = Bot(fc2, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None).step()
     assert acts[0]["action"] == "hold" and fc2.stops == []
 
 
 def test_bot_exits_long_on_channel_break():
     closes = np.r_[np.full(40, 100.0), np.linspace(100, 150, 30), [120.0]]
     fc = FakeClient(make_df(closes), pos={"side": 1, "size": 2.0, "stop": 100.0, "entry": 110})
-    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False).step()
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None).step()
     assert acts[0]["action"] == "exit"
     (sym, side, qty), kw = fc.orders[0]
     assert side == -1 and qty == 2.0 and kw["reduce_only"] is True
@@ -184,3 +186,45 @@ def test_next_run_time():
     from datetime import datetime, timezone
     now = datetime(2026, 1, 1, 23, 0, tzinfo=timezone.utc)
     assert seconds_to_next_run(now) == pytest.approx(3600 + 120)
+
+
+BREAKOUT = np.r_[np.full(40, 100.0), np.linspace(100, 120, 10)]
+
+
+def test_bot_skips_entry_when_funding_too_expensive():
+    fc = FakeClient(make_df(BREAKOUT))
+    fc.funding = 0.002  # лонги платять 0.2% за 8 год
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None).step()
+    assert acts[0]["action"] == "skip_funding" and fc.orders == []
+
+
+def test_bot_is_idempotent_within_same_candle(tmp_path):
+    fc = FakeClient(make_df(BREAKOUT))
+    sf = str(tmp_path / "state.json")
+    Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=sf).step()
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=sf).step()  # перезапуск
+    assert len(fc.orders) == 1 and acts[0]["action"] == "already_done"
+
+
+def test_bot_halts_new_entries_after_max_drawdown(tmp_path):
+    import json
+    sf = tmp_path / "state.json"
+    sf.write_text(json.dumps({"last_bar": {}, "peak_equity": 10000.0, "halted": False}))
+    fc = FakeClient(make_df(BREAKOUT))  # капітал 3000 => просадка 70%
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=str(sf)).step()
+    kinds = [a["action"] for a in acts]
+    assert "halt" in kinds and "skip_halted" in kinds and fc.orders == []
+
+
+def test_live_bot_replay_matches_backtest():
+    """Справжній код бота, прогнаний по історії на симуляторі біржі,
+    робить ті самі угоди, що й бектест."""
+    from bot import PARAMS
+    from sim import replay
+    df = load_csv("data/ETHUSDT_1d.csv", start="2019-01-01", end="2023-01-01")
+    bt = run_backtest(df, PARAMS)
+    ex, _ = replay({"ETHUSDT": df}, PARAMS, start="2019-01-01")
+    a = [(t.entry_time, t.side, t.exit_time, t.reason) for t in bt.trades if t.reason != "end"]
+    b = [(t.entry_time, t.side, t.exit_time, t.reason) for t in ex.trades]
+    assert len(a) > 20 and a == b
+    assert list(ex.equity_curve.values())[-1] == pytest.approx(bt.equity.iloc[-1], rel=1e-3)

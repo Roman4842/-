@@ -37,36 +37,74 @@ PARAMS = Params(entry_len=30, exit_len=20, trend_len=50, atr_len=20,
 log = logging.getLogger("bot")
 
 
+# Не входити, якщо фандинг ПРОТИ нас більший за це значення за 8 год (0.05% = 5x норми).
+MAX_ADVERSE_FUNDING = 0.0005
+# Аварійна зупинка: при просадці від піку більше цього — нові угоди не відкриваються
+# (наявні позиції й надалі ведуться стопами). Скидається видаленням файлу стану.
+MAX_DRAWDOWN = 0.25
+
+
 class Bot:
-    def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True):
+    def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
+                 state_file: str | None = "bot_state.json", notifier=None):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
         self.dry = dry_run
+        self.state_file = state_file
+        self.notify = notifier or (lambda text: None)
+        self.state = self._load_state()
         self.actions: list[dict] = []  # журнал рішень (для тестів і логів)
+
+    # ------------------------------------------------------------- стан
+    def _load_state(self) -> dict:
+        if self.state_file and os.path.exists(self.state_file):
+            with open(self.state_file) as f:
+                return json.load(f)
+        return {"last_bar": {}, "peak_equity": 0.0, "halted": False}
+
+    def _save_state(self):
+        if self.state_file and not self.dry:
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.state, f, indent=2)
+            os.replace(tmp, self.state_file)
 
     def _act(self, kind: str, **kw):
         rec = {"action": kind, **kw}
         self.actions.append(rec)
         log.info("%s%s", "[DRY] " if self.dry else "", json.dumps(rec, default=str))
+        if kind in ("enter", "exit", "halt", "error"):
+            self.notify(("[DRY] " if self.dry else "") + json.dumps(rec, default=str, ensure_ascii=False))
         return rec
 
     def step(self) -> list[dict]:
         """Один прохід по всіх монетах. Викликати після закриття денної свічки."""
         self.actions = []
         equity = self.c.equity_usdt()
+        st = self.state
+        st["peak_equity"] = max(st.get("peak_equity", 0.0), equity)
+        dd = 1 - equity / st["peak_equity"] if st["peak_equity"] > 0 else 0.0
+        if dd >= MAX_DRAWDOWN and not st.get("halted"):
+            st["halted"] = True
+            self._act("halt", equity=equity, peak=st["peak_equity"], drawdown=round(dd, 3))
         per_symbol = equity / len(self.symbols)
-        log.info("Капітал %.2f USDT, на монету %.2f", equity, per_symbol)
+        log.info("Капітал %.2f USDT, на монету %.2f, просадка %.1f%%", equity, per_symbol, dd * 100)
         for sym in self.symbols:
             try:
                 self._handle(sym, per_symbol)
             except BybitError as e:
                 log.error("%s: %s", sym, e)
                 self._act("error", symbol=sym, error=str(e))
+        self._save_state()
         return self.actions
 
     def _handle(self, sym: str, capital: float):
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
+        bar = str(df.index[-1])
+        if self.state["last_bar"].get(sym) == bar:
+            return self._act("already_done", symbol=sym, bar=bar)
+        self.state["last_bar"][sym] = bar
         d = add_indicators(df, self.p)
         row = d.iloc[-1]
         inst = self.c.instrument(sym)
@@ -90,6 +128,11 @@ class Bot:
         sig = entry_signal(row, self.p)
         if sig == 0:
             return self._act("flat", symbol=sym, close=row["close"])
+        if self.state.get("halted"):
+            return self._act("skip_halted", symbol=sym, side=sig)
+        funding = self.c.funding_rate(sym)
+        if sig * funding > MAX_ADVERSE_FUNDING:  # лонг платить при +, шорт при -
+            return self._act("skip_funding", symbol=sym, side=sig, funding=funding)
         price = row["close"]
         qty = round_step(position_qty(capital, price, row["atr"], self.p), inst["qty_step"])
         if qty < inst["min_qty"]:
@@ -99,6 +142,22 @@ class Bot:
             self.c.set_leverage(sym, self.p.max_leverage)
             self.c.market_order(sym, sig, qty, stop_loss=stop)
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop)
+
+
+def telegram_notifier():
+    """Сповіщення в Telegram, якщо задані TELEGRAM_TOKEN і TELEGRAM_CHAT_ID."""
+    token, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        return None
+    import requests
+
+    def send(text: str):
+        try:
+            requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          json={"chat_id": chat, "text": text[:4000]}, timeout=10)
+        except Exception as e:  # сповіщення не повинні ламати торгівлю
+            log.warning("Telegram: %s", e)
+    return send
 
 
 def seconds_to_next_run(now: datetime | None = None, delay_min: int = 2) -> float:
@@ -120,7 +179,7 @@ def main():
     testnet = os.environ.get("BYBIT_TESTNET", "1") != "0"
     client = BybitClient(os.environ.get("BYBIT_API_KEY", ""), os.environ.get("BYBIT_API_SECRET", ""),
                          testnet=testnet)
-    bot = Bot(client, dry_run=not args.live)
+    bot = Bot(client, dry_run=not args.live, notifier=telegram_notifier())
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
 

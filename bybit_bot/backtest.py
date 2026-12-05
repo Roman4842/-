@@ -117,14 +117,14 @@ def run_backtest(
 
         if pending != 0 and side == 0 and cash > 0:
             prev = d.iloc[i - 1]
-            q = position_qty(cash, o[i], prev["atr"], p)
+            q = position_qty(cash, prev["close"], prev["atr"], p)
             if q > 0:
                 side = pending
                 entry_px = o[i] * (1 + slippage * side)
                 qty = q
                 fee_paid = qty * entry_px * fee
                 cash -= fee_paid
-                stop = entry_px - side * p.stop_atr * prev["atr"]
+                stop = prev["close"] - side * p.stop_atr * prev["atr"]  # як у живому боті
                 trades.append(Trade(side, t, entry_px, qty, pnl=-fee_paid))
         pending = 0
 

@@ -102,6 +102,11 @@ class BybitClient:
             "tick": info["priceFilter"]["tickSize"],
         }
 
+    def funding_rate(self, symbol: str) -> float:
+        """Поточна ставка фандингу за 8 год (+ — лонги платять шортам)."""
+        res = self._request("GET", "/v5/market/tickers", {"category": "linear", "symbol": symbol})
+        return float(res["list"][0].get("fundingRate") or 0.0)
+
     # --------------------------------------------------------------- account
     def equity_usdt(self) -> float:
         res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"}, auth=True)
