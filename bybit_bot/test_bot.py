@@ -355,3 +355,53 @@ def test_limit_then_market_falls_back_to_market_for_unfilled_rest(monkeypatch):
     assert creates[0]["orderType"] == "Limit" and creates[0]["timeInForce"] == "PostOnly" and creates[0]["price"] == "99.5"
     assert creates[1]["orderType"] == "Market" and float(creates[1]["qty"]) == pytest.approx(0.7)
     assert any(path == "/v5/order/cancel" for path, _ in calls)
+
+
+def test_agents_observe_mode_does_not_change_trades():
+    from agents import Coordinator, FearGreedAgent
+    fc = FakeClient(make_df(BREAKOUT))
+    coord = Coordinator([FearGreedAgent(lambda d: 95.0, "contrarian", mode="observe")], journal=None)
+    acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None, coordinator=coord).step()
+    assert acts[0]["action"] == "agents" and acts[0]["opinions"]["fear_greed"]["value"] == 95.0
+    assert acts[1]["action"] == "enter"
+
+
+def test_active_agent_can_veto_and_scale():
+    from agents import Coordinator, FearGreedAgent
+    coord = Coordinator([FearGreedAgent(lambda d: 95.0, "contrarian", mode="active")], journal=None)
+    acts = Bot(FakeClient(make_df(BREAKOUT)), symbols=["BTCUSDT"], params=P, dry_run=False,
+               state_file=None, coordinator=coord).step()
+    assert acts[1]["action"] == "skip_agents"  # екстремальна жадібність => лонг заборонено
+    base = Bot(FakeClient(make_df(BREAKOUT)), symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None).step()
+    coord = Coordinator([FearGreedAgent(lambda d: 95.0, "half", mode="active")], journal=None)
+    half = Bot(FakeClient(make_df(BREAKOUT)), symbols=["BTCUSDT"], params=P, dry_run=False,
+               state_file=None, coordinator=coord).step()
+    assert half[1]["qty"] == pytest.approx(base[0]["qty"] / 2, rel=0.01)
+
+
+def test_agent_source_failure_does_not_break_trading():
+    from agents import Coordinator, FearGreedAgent
+
+    def boom(d):
+        raise RuntimeError("api down")
+    coord = Coordinator([FearGreedAgent(boom, mode="active")], journal=None)
+    acts = Bot(FakeClient(make_df(BREAKOUT)), symbols=["BTCUSDT"], params=P, dry_run=False,
+               state_file=None, coordinator=coord).step()
+    assert acts[1]["action"] == "enter"
+
+
+def test_coordinator_journal(tmp_path):
+    from agents import Coordinator, FearGreedAgent, NewsAgent
+    j = tmp_path / "j.csv"
+    c = Coordinator([FearGreedAgent(lambda d: 9.0), NewsAgent(lambda d: -2.1)], journal=str(j))
+    c.decide(pd.Timestamp("2026-12-05"))
+    text = j.read_text()
+    assert "fear_greed" in text and "news" in text and "COORDINATOR" in text
+
+
+def test_backtest_gate_veto_blocks_entries():
+    df = load_csv("data/BTCUSDT_1d.csv", start="2020-01-01", end="2022-01-01")
+    veto = pd.DataFrame({"mult_long": 0.0, "mult_short": 0.0}, index=df.index)
+    assert run_backtest(df, P, gate=veto).trades == []
+    ones = pd.DataFrame({"mult_long": 1.0, "mult_short": 1.0}, index=df.index)
+    assert len(run_backtest(df, P, gate=ones).trades) == len(run_backtest(df, P).trades)

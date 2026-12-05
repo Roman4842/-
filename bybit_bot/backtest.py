@@ -79,8 +79,14 @@ def run_backtest(
     fee: float = TAKER_FEE,
     slippage: float = SLIPPAGE,
     funding_per_8h: float = FUNDING_PER_8H,
+    gate: pd.DataFrame | None = None,
 ) -> Result:
+    """gate — множники агентів (mult_long, mult_short) по датах; 0 = заборона входу."""
     d = add_indicators(df, p)
+    if gate is not None:
+        g = gate.reindex(d.index).fillna(1.0)
+        g_long, g_short = g["mult_long"].to_numpy(), g["mult_short"].to_numpy()
+    pending_mult = 1.0
     funding_per_bar = funding_per_8h * bar_hours / 8.0
 
     cash = start_equity          # реалізований капітал
@@ -117,7 +123,7 @@ def run_backtest(
 
         if pending != 0 and side == 0 and cash > 0:
             prev = d.iloc[i - 1]
-            q = position_qty(cash, prev["close"], prev["atr"], p)
+            q = position_qty(cash, prev["close"], prev["atr"], p) * pending_mult
             if q > 0:
                 side = pending
                 entry_px = o[i] * (1 + slippage * side)
@@ -162,6 +168,10 @@ def run_backtest(
                 stop = trail_stop(side, stop, row, p)
         else:
             pending = entry_signal(row, p)
+            if pending != 0 and gate is not None:
+                pending_mult = g_long[i] if pending > 0 else g_short[i]
+                if pending_mult <= 0:
+                    pending = 0
 
     # закрити відкриту позицію на останній ціні для чесної статистики
     if side != 0:

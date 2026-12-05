@@ -4,3 +4,4 @@ __pycache__/
 .env
 bot_state.json
 bot_state.json.tmp
+agents_journal.csv

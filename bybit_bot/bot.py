@@ -24,6 +24,8 @@ import json
 import logging
 import os
 import time
+
+import pandas as pd
 from datetime import datetime, timezone
 
 from bybit_client import BybitClient, BybitError, round_step
@@ -48,7 +50,7 @@ MAX_DRAWDOWN = 0.25
 class Bot:
     def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
                  state_file: str | None = "bot_state.json", notifier=None,
-                 allow_min_order: bool = True, use_limit: bool = True):
+                 allow_min_order: bool = True, use_limit: bool = True, coordinator=None):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -58,6 +60,8 @@ class Bot:
         self.use_limit = use_limit               # вхід лімітним (maker), потім ринковим
         self._equity = 0.0
         self._open_risk = 0.0
+        self.coord = coordinator              # агенти (страх/жадібність, новини); None = без них
+        self._mult = (1.0, 1.0)
         self.notify = notifier or (lambda text: None)
         self.state = self._load_state()
         # після ордера на справжній біржі перевіряємо, що позиція/стоп дійсно є
@@ -82,7 +86,7 @@ class Bot:
         rec = {"action": kind, **kw}
         self.actions.append(rec)
         log.info("%s%s", "[DRY] " if self.dry else "", json.dumps(rec, default=str))
-        if kind in ("enter", "exit", "halt", "error"):
+        if kind in ("enter", "exit", "halt", "error", "agents"):
             self.notify(("[DRY] " if self.dry else "") + json.dumps(rec, default=str, ensure_ascii=False))
         return rec
 
@@ -111,6 +115,12 @@ class Bot:
         if dd >= MAX_DRAWDOWN and not st.get("halted"):
             st["halted"] = True
             self._act("halt", equity=equity, peak=st["peak_equity"], drawdown=round(dd, 3))
+        self._mult = (1.0, 1.0)
+        if self.coord is not None:
+            ml, ms, ops = self.coord.decide(pd.Timestamp.now(tz="UTC").normalize())
+            self._mult = (ml, ms)
+            self._act("agents", mult_long=ml, mult_short=ms,
+                      opinions={o.agent: {"value": o.value, "note": o.note} for o in ops})
         # сумарний ризик відкритих позицій (до їхніх стопів) — для ліміту на мінімальні ордери
         self._open_risk = 0.0
         if self.allow_min_order:
@@ -170,9 +180,12 @@ class Bot:
         funding = self.c.funding_rate(sym)
         if sig * funding > MAX_ADVERSE_FUNDING:  # лонг платить при +, шорт при -
             return self._act("skip_funding", symbol=sym, side=sig, funding=funding)
+        mult = self._mult[0] if sig > 0 else self._mult[1]
+        if mult <= 0:
+            return self._act("skip_agents", symbol=sym, side=sig)
         price = row["close"]
         stop_dist = self.p.stop_atr * row["atr"]
-        qty = round_step(position_qty(capital, price, row["atr"], self.p), inst["qty_step"])
+        qty = round_step(position_qty(capital, price, row["atr"], self.p) * mult, inst["qty_step"])
         min_notional = inst.get("min_notional", 5.0)
         # найменший ордер, який прийме біржа
         step = float(inst["qty_step"])
@@ -233,6 +246,26 @@ def preflight(client: BybitClient, symbols=SYMBOLS) -> bool:
         line(False, f"Помилка API: {e}")
     print("Готово до роботи" if ok else "Є проблеми — виправте перед запуском")
     return ok
+
+
+def build_coordinator():
+    """Агенти. Режим кожного: active (впливає на угоди) | observe (лише журнал) | off.
+    За замовчуванням обидва ЛИШЕ спостерігають: у бектесті 2018–26 фільтр страху/жадібності
+    погіршив результат (research_agents.py), а історії новин для перевірки ще немає.
+      BOT_AGENT_FNG=observe        BOT_AGENT_FNG_RULE=contrarian|follow|half
+      BOT_AGENT_NEWS=observe"""
+    from agents import Coordinator, FearGreedAgent, NewsAgent, fng_live, gdelt_tone_live
+    agents = []
+    m = os.environ.get("BOT_AGENT_FNG", "observe")
+    if m != "off":
+        agents.append(FearGreedAgent(fng_live(), rule=os.environ.get("BOT_AGENT_FNG_RULE", "contrarian"), mode=m))
+    m = os.environ.get("BOT_AGENT_NEWS", "observe")
+    if m != "off":
+        agents.append(NewsAgent(gdelt_tone_live(), mode=m))
+    if any(a.mode == "active" for a in agents):
+        log.warning("Увімкнено активних агентів: %s — вони не пройшли бектест",
+                    [a.name for a in agents if a.mode == "active"])
+    return Coordinator(agents) if agents else None
 
 
 def telegram_notifier():
@@ -310,7 +343,8 @@ def main():
              params.risk_per_trade * 100, params.max_leverage, MAX_DRAWDOWN * 100)
     symbols = [s.strip().upper() for s in os.environ.get("BOT_SYMBOLS", ",".join(SYMBOLS)).split(",") if s.strip()]
     log.info("Монети: %s", ", ".join(symbols))
-    bot = Bot(client, symbols=symbols, params=params, dry_run=not args.live, notifier=telegram_notifier())
+    bot = Bot(client, symbols=symbols, params=params, dry_run=not args.live, notifier=telegram_notifier(),
+              coordinator=build_coordinator())
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
 
