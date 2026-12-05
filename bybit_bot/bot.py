@@ -54,7 +54,8 @@ class Bot:
                  mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
                  sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
                  guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5,
-                 vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120):
+                 vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
+                 vol_be_r: float = 1.0):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -73,6 +74,7 @@ class Bot:
         # режим "volume" (годинні свічки): пробій vol_n-годинного каналу при обсязі > vol_mult × середній,
         # за денним трендом; стоп vol_stop_atr × ATR(24 год), вихід через vol_hours годин (intraday.py)
         self.vol_n, self.vol_mult, self.vol_stop_atr, self.vol_hours = vol_n, vol_mult, vol_stop_atr, vol_hours
+        self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
@@ -226,8 +228,17 @@ class Bot:
                 times.pop(sym, None)
                 return self._act("exit", symbol=sym, side=pos["side"], qty=pos["size"], price=price,
                                  reason="time", mode="volume")
+            dist = self.state.setdefault("vol_dist", {}).get(sym)
+            sd = pos["side"]
+            if (self.vol_be_r and dist and sd * (price - pos["entry"]) >= self.vol_be_r * dist
+                    and (pos["stop"] is None or sd * (pos["entry"] - pos["stop"]) > 0)):
+                be = round_step(pos["entry"], inst["tick"])
+                if not self.dry:
+                    self.c.set_stop(sym, be)
+                return self._act("breakeven", symbol=sym, side=sd, stop=be, mode="volume")
             return self._act("hold", symbol=sym, side=pos["side"], hours=age, mode="volume")
         times.pop(sym, None)
+        self.state.setdefault("vol_dist", {}).pop(sym, None)
         win = df.iloc[-self.vol_n - 1:-1]
         if df["volume"].iloc[-1] <= self.vol_mult * win["volume"].mean():
             return self._act("flat", symbol=sym, close=price, mode="volume")
@@ -269,6 +280,7 @@ class Bot:
                 self.c.market_order(sym, sig, qty, stop_loss=stop)
             self._verify(sym, expect_side=sig, stop=stop)
         times[sym] = str(bar + pd.Timedelta(hours=1))
+        self.state.setdefault("vol_dist", {})[sym] = stop_dist
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode="volume",
                          **({"note": note} if note else {}))
 
@@ -528,7 +540,8 @@ def main():
               guards=__import__("guards").build_guards(os.environ.get("BOT_GUARDS", "")),
               tp_r=float(os.environ.get("BOT_TAKE_PROFIT_R", "0")),
               tp_frac=float(os.environ.get("BOT_TAKE_PROFIT_PART", "50")) / 100,
-              vol_mult=float(os.environ.get("BOT_VOLUME_MULT", "3")))
+              vol_mult=float(os.environ.get("BOT_VOLUME_MULT", "3")),
+              vol_be_r=float(os.environ.get("BOT_BREAKEVEN_R", "1")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))

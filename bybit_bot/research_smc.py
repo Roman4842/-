@@ -35,9 +35,10 @@ BH = {None: 1.0, "15min": 0.25, "4h": 4.0}.get(RULE, 1.0)
 def one(args):
     name, sym, a, b = args
     fn, kw = VARIANTS[name]
+    kw = dict(kw); bkw = kw.pop("bt", {})
     df = it.load_h(sym, RULE) if RULE != "15min" else it.load_15(sym)
     sig = getattr(it, fn)(df, **kw)
-    e, t = it.backtest(df, sig, bar_hours=BH, start=a, end=b)
+    e, t = it.backtest(df, sig, bar_hours=BH, start=a, end=b, **bkw)
     return name, sym, a, e.resample("1D").last().pct_change().dropna(), t
 
 

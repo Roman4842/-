@@ -45,9 +45,12 @@ class Sig:
     max_bars: int = 48
 
 
-def backtest(df: pd.DataFrame, signals: dict[int, Sig], risk=0.01, max_lev=5.0, bar_hours=1.0, start=None, end=None):
+def backtest(df: pd.DataFrame, signals: dict[int, Sig], risk=0.01, max_lev=5.0, bar_hours=1.0, start=None, end=None,
+             trail_k=0.0, be_r=0.0, atr_n=24):
+    """trail_k>0: трейлінг-стоп close − trail_k×ATR (лише підтягується); be_r>0: стоп у беззбиток після +be_r R."""
     """signals: {індекс свічки: Sig} — сигнал на закритті свічки, ордер діє з наступної."""
     o, h, l, c = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
+    a_arr = atr(df, atr_n).to_numpy() if trail_k else None
     idx = df.index
     cash, pos, pend = 1000.0, None, None
     eq, trades = [], []
@@ -80,7 +83,7 @@ def backtest(df: pd.DataFrame, signals: dict[int, Sig], risk=0.01, max_lev=5.0, 
                 if dist > 0 and cash > 0:
                     qty = min(cash * risk / dist, cash * max_lev / filled)
                     f = qty * filled * fee
-                    pos = dict(side=s.side, qty=qty, entry=filled, stop=s.stop, target=s.target, age=0,
+                    pos = dict(side=s.side, qty=qty, entry=filled, stop=s.stop, target=s.target, age=0, dist=dist,
                                maxb=s.max_bars, i0=i, pnl=-f, risk=cash * risk)
                     cash -= f
             else:
@@ -99,6 +102,13 @@ def backtest(df: pd.DataFrame, signals: dict[int, Sig], risk=0.01, max_lev=5.0, 
             pos["age"] += 1
             if pos["age"] >= pos["maxb"]:
                 close(c[i], "time", i)
+        if pos is not None:   # керування стопом по закриттю свічки (як бот: раз на годину)
+            sd = pos["side"]
+            if be_r and sd * (c[i] - pos["entry"]) >= be_r * pos["dist"]:
+                pos["stop"] = max(pos["stop"], pos["entry"]) if sd > 0 else min(pos["stop"], pos["entry"])
+            if trail_k:
+                ns = c[i] - sd * trail_k * a_arr[i]
+                pos["stop"] = max(pos["stop"], ns) if sd > 0 else min(pos["stop"], ns)
         eq.append(cash + (pos["side"] * pos["qty"] * (c[i] - pos["entry"]) if pos else 0.0))
         s = signals.get(i)
         if s is not None and pos is None and pend is None:
