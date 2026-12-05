@@ -405,3 +405,19 @@ def test_backtest_gate_veto_blocks_entries():
     assert run_backtest(df, P, gate=veto).trades == []
     ones = pd.DataFrame({"mult_long": 1.0, "mult_short": 1.0}, index=df.index)
     assert len(run_backtest(df, P, gate=ones).trades) == len(run_backtest(df, P).trades)
+
+
+def test_always_mode_enters_holds_and_exits():
+    up = np.r_[np.full(30, 100.0), np.linspace(100, 115, 8)]
+    fc = FakeClient(make_df(up))
+    acts = Bot(fc, symbols=["BTCUSDT"], dry_run=False, state_file=None, mode="always", always_lev=2).step()
+    a = acts[0]
+    assert a["action"] == "enter" and a["side"] == 1 and a["mode"] == "always"
+    assert a["qty"] == pytest.approx(3000 * 2 / 115, rel=0.01)       # капітал × плече
+    assert a["stop"] == pytest.approx(115 * (1 - 0.25), rel=0.01)     # півдороги до ліквідації
+    fc2 = FakeClient(make_df(up), pos={"side": 1, "size": 1.0, "stop": 80.0, "entry": 110})
+    assert Bot(fc2, symbols=["BTCUSDT"], dry_run=False, state_file=None, mode="always").step()[0]["action"] == "hold"
+    down = np.r_[up, np.linspace(114, 100, 6)]
+    fc3 = FakeClient(make_df(down), pos={"side": 1, "size": 1.0, "stop": 80.0, "entry": 110})
+    acts = Bot(fc3, symbols=["BTCUSDT"], dry_run=False, state_file=None, mode="always").step()
+    assert acts[0]["action"] == "exit" and fc3.orders[0][1]["reduce_only"] is True

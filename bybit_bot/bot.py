@@ -50,7 +50,8 @@ MAX_DRAWDOWN = 0.25
 class Bot:
     def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
                  state_file: str | None = "bot_state.json", notifier=None,
-                 allow_min_order: bool = True, use_limit: bool = True, coordinator=None):
+                 allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
+                 mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -60,6 +61,8 @@ class Bot:
         self.use_limit = use_limit               # вхід лімітним (maker), потім ринковим
         self._equity = 0.0
         self._open_risk = 0.0
+        self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
+        self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
         self.coord = coordinator              # агенти (страх/жадібність, новини); None = без них
         self._mult = (1.0, 1.0)
         self.notify = notifier or (lambda text: None)
@@ -143,6 +146,42 @@ class Bot:
         self._save_state()
         return self.actions
 
+    def _handle_always(self, sym: str, capital: float, df: pd.DataFrame):
+        """Режим «завжди в ринку»: поки EMA(fast) > EMA(slow) — тримаємо лонг на always_lev
+        від частки капіталу, інакше — без позиції (шорти в тестах погіршували результат).
+        Аварійний стоп на біржі — на півдорозі до ліквідації."""
+        c = df["close"]
+        fast = c.ewm(span=self.always_fast).mean().iloc[-1]
+        slow = c.ewm(span=self.always_slow).mean().iloc[-1]
+        want = 1 if fast > slow else 0
+        inst = self.c.instrument(sym)
+        pos = self.c.position(sym)
+        price = float(c.iloc[-1])
+        if pos["side"] == 1 and want == 1:
+            return self._act("hold", symbol=sym, side=1, mode="always")
+        if pos["side"] != 0 and (want == 0 or pos["side"] != want):
+            if not self.dry:
+                self.c.market_order(sym, -pos["side"], pos["size"], reduce_only=True)
+                self._verify(sym, expect_side=0)
+            return self._act("exit", symbol=sym, side=pos["side"], qty=pos["size"], price=price, mode="always")
+        if want == 0:
+            return self._act("flat", symbol=sym, close=price, mode="always")
+        if self.state.get("halted"):
+            return self._act("skip_halted", symbol=sym, side=1)
+        lev = self.always_lev
+        qty = round_step(capital * lev / price, inst["qty_step"])
+        if qty < inst["min_qty"] or qty * price < inst.get("min_notional", 5.0):
+            return self._act("skip_small", symbol=sym, qty=qty, min_qty=inst["min_qty"])
+        stop = round_step(price * (1 - 0.5 / lev), inst["tick"])  # півдороги до ліквідації
+        if not self.dry:
+            self.c.set_leverage(sym, max(lev, 1))
+            if self.use_limit and hasattr(self.c, "limit_then_market"):
+                self.c.limit_then_market(sym, 1, qty, stop_loss=stop, qty_step=inst["qty_step"])
+            else:
+                self.c.market_order(sym, 1, qty, stop_loss=stop)
+            self._verify(sym, expect_side=1, stop=stop)
+        return self._act("enter", symbol=sym, side=1, qty=qty, price=price, stop=stop, mode="always")
+
     def _handle(self, sym: str, capital: float):
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
         if len(df) < max(self.p.trend_len, self.p.entry_len, self.p.atr_len) + 2:
@@ -151,6 +190,8 @@ class Bot:
         if self.state["last_bar"].get(sym) == bar:
             return self._act("already_done", symbol=sym, bar=bar)
         self.state["last_bar"][sym] = bar
+        if self.mode == "always":
+            return self._handle_always(sym, capital, df)
         d = add_indicators(df, self.p)
         row = d.iloc[-1]
         inst = self.c.instrument(sym)
@@ -344,7 +385,13 @@ def main():
     symbols = [s.strip().upper() for s in os.environ.get("BOT_SYMBOLS", ",".join(SYMBOLS)).split(",") if s.strip()]
     log.info("Монети: %s", ", ".join(symbols))
     bot = Bot(client, symbols=symbols, params=params, dry_run=not args.live, notifier=telegram_notifier(),
-              coordinator=build_coordinator())
+              coordinator=build_coordinator(), mode=os.environ.get("BOT_MODE", "breakout"),
+              always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")))
+    if bot.mode == "always":
+        log.info("Режим ЗАВЖДИ В РИНКУ (EMA %d/%d, лише лонг), плече %gx", bot.always_fast, bot.always_slow, bot.always_lev)
+        if bot.always_lev > 3:
+            log.warning("!!! Плече %gx у режимі always: у тестах 2023–26 при 5x $1000→$529, при 10x+ рахунок згорів",
+                        bot.always_lev)
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
 
