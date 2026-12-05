@@ -20,7 +20,7 @@ VARIANTS = ["", "volatility", "volatility:2.5:0.5", "market", "shock:1.0:0.5", "
 
 
 def run(args):
-    setname, guards, prof = args
+    setname, guards, prof, *tp = args
     import bot as botmod
     from bot import Bot, PARAMS
     from guards import build_guards
@@ -38,7 +38,7 @@ def run(args):
     sl = prof == "slider"   # повзунок 5% × 25x + ліміт ризику 20%
     p = Params(**{**PARAMS.to_dict(), "max_leverage": lev, **({} if sl else {"risk_per_trade": r})})
     bot = Bot(ex, symbols=syms, params=p, dry_run=False, state_file=None, use_limit=False,
-              guards=build_guards(guards), **({"sizing": "margin", "margin_pct": r, "max_heat": 0.2} if sl else {}))
+              guards=build_guards(guards), tp_r=tp[0] if tp else 0.0, tp_frac=tp[1] if tp else 0.5, **({"sizing": "margin", "margin_pct": r, "max_heat": 0.2} if sl else {}))
     for t in sorted(set().union(*[set(d.index) for d in data.values()])):
         ex.advance(t)
         if t >= pd.Timestamp(start):

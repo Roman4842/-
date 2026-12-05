@@ -53,7 +53,7 @@ class Bot:
                  allow_min_order: bool = True, use_limit: bool = True, coordinator=None,
                  mode: str = "breakout", always_lev: float = 2.0, always_fast: int = 3, always_slow: int = 10,
                  sizing: str = "risk", margin_pct: float = 0.10, max_heat: float = 0.0,
-                 guards: list | None = None):
+                 guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -67,6 +67,8 @@ class Bot:
         # «теплова» межа черепах: сумарний ризик усіх позицій до стопів ≤ max_heat × капітал (0 = вимк.)
         self.max_heat = max_heat
         self.guards = guards or []             # захисні агенти (guards.py)
+        # часткова фіксація прибутку: tp_frac позиції лімітним reduce-only ордером на +tp_r × R
+        self.tp_r, self.tp_frac = tp_r, tp_frac
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
         self.always_lev, self.always_fast, self.always_slow = always_lev, always_fast, always_slow
@@ -113,6 +115,14 @@ class Bot:
                     self._act("stop_reattached", symbol=sym, stop=stop)
                 return
         self._act("error", symbol=sym, error=f"позиція не відповідає очікуваній (side={expect_side})")
+
+    def _cancel_tp(self, sym: str):
+        oid = self.state.get("tp", {}).pop(sym, None)
+        if oid and hasattr(self.c, "cancel_order"):
+            try:
+                self.c.cancel_order(sym, oid)
+            except BybitError as e:
+                log.warning("%s: не вдалося скасувати тейк %s: %s", sym, oid, e)
 
     def step(self) -> list[dict]:
         """Один прохід по всіх монетах. Викликати після закриття денної свічки."""
@@ -209,6 +219,7 @@ class Bot:
             side = pos["side"]
             if exit_signal(row, side):
                 if not self.dry:
+                    self._cancel_tp(sym)
                     self.c.market_order(sym, -side, pos["size"], reduce_only=True)
                     self._verify(sym, expect_side=0)
                 return self._act("exit", symbol=sym, side=side, qty=pos["size"], price=row["close"])
@@ -227,6 +238,8 @@ class Bot:
                 return self._act("trail_stop", symbol=sym, side=side, old=pos["stop"], new=new_stop)
             return self._act("hold", symbol=sym, side=side, stop=cur)
 
+        if not self.dry:
+            self._cancel_tp(sym)       # позиція закрилась стопом — прибрати старий тейк
         sig = entry_signal(row, self.p)
         if sig == 0:
             return self._act("flat", symbol=sym, close=row["close"])
@@ -294,6 +307,13 @@ class Bot:
                 self.c.market_order(sym, sig, qty, stop_loss=stop)
             self._verify(sym, expect_side=sig, stop=stop)
         rec = dict(symbol=sym, side=sig, qty=qty, price=price, stop=stop)
+        if self.tp_r > 0 and self.mode != "always":
+            tq = round_step(qty * self.tp_frac, inst["qty_step"])
+            if tq >= inst["min_qty"] and tq * price >= inst.get("min_notional", 5.0):
+                tp_px = round_step(price + sig * self.tp_r * stop_dist, inst["tick"])
+                rec["take_profit"] = tp_px
+                if not self.dry and hasattr(self.c, "take_profit"):
+                    self.state.setdefault("tp", {})[sym] = self.c.take_profit(sym, sig, tq, tp_px)
         if note:
             rec["note"] = note
         return self._act("enter", **rec)
@@ -430,7 +450,9 @@ def main():
               # у режимі повзунка ліміт 20% обов'язковий за замовчуванням: без нього 11 монет × 25x = ліквідація
               max_heat=float(os.environ.get("BOT_MAX_HEAT", "20" if os.environ.get("BOT_MARGIN_PCT") else "0")) / 100,
               always_lev=float(os.environ.get("BOT_ALWAYS_LEVERAGE", "2")),
-              guards=__import__("guards").build_guards(os.environ.get("BOT_GUARDS", "")))
+              guards=__import__("guards").build_guards(os.environ.get("BOT_GUARDS", "")),
+              tp_r=float(os.environ.get("BOT_TAKE_PROFIT_R", "0")),
+              tp_frac=float(os.environ.get("BOT_TAKE_PROFIT_PART", "50")) / 100)
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))

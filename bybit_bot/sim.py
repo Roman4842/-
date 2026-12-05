@@ -36,6 +36,7 @@ class SimExchange:
         self.trades: list[Trade] = []
         self.open_tr: dict[str, Trade] = {}
         self.equity_curve: dict[pd.Timestamp, float] = {}
+        self.tp: dict[str, tuple] = {}     # reduce-only лімітки фіксації прибутку: sym → (id, side, qty, price)
 
     # ----------------------------------------------- інтерфейс BybitClient
     def klines(self, symbol, interval="D", limit=300):
@@ -77,6 +78,38 @@ class SimExchange:
                 raise BybitError(110007, "insufficient available balance")
         self.orders.append((symbol, side, qty, stop_loss, reduce_only))
         return {"orderId": f"sim-{len(self.orders)}"}
+
+    def take_profit(self, symbol, pos_side, qty, price):
+        oid = f"tp-{symbol}-{len(self.trades)}-{len(self.orders)}"
+        self.tp[symbol] = (oid, pos_side, float(qty), float(price))
+        return oid
+
+    def cancel_order(self, symbol, order_id):
+        if self.tp.get(symbol, (None,))[0] == order_id:
+            del self.tp[symbol]
+
+    def _tp_check(self, s, o, h, l):
+        """Лімітка фіксації прибутку: виконується, якщо ціна торкнулась (maker, без прослизання)."""
+        p, tp = self.pos[s], self.tp.get(s)
+        if not tp:
+            return
+        if not p["side"] or p["side"] != tp[1]:
+            if not p["side"]:
+                del self.tp[s]          # біржа скасовує reduce-only без позиції
+            return
+        _, side, q, px = tp
+        if (side > 0 and h >= px) or (side < 0 and l <= px):
+            fill = max(o, px) if side > 0 else min(o, px)
+            q = min(q, p["size"])
+            pnl = side * q * (fill - p["entry"]) - q * fill * self.maker_fee
+            self.cash += pnl
+            self.open_tr[s].pnl += pnl
+            p["size"] -= q
+            del self.tp[s]
+            if p["size"] <= 1e-12:
+                tr = self.open_tr.pop(s); tr.exit_time, tr.exit_price, tr.reason = self.t, fill, "take_profit"
+                self.trades.append(tr)
+                self.pos[s] = {"side": 0, "size": 0.0, "stop": None, "entry": 0.0}
 
     def set_stop(self, symbol, stop_loss):
         self.pos[symbol]["stop"] = float(stop_loss)
@@ -125,6 +158,7 @@ class SimExchange:
                     self._close(sym, min(o, p["stop"]), t, "stop")
                 elif p["side"] < 0 and h >= p["stop"]:
                     self._close(sym, max(o, p["stop"]), t, "stop")
+            self._tp_check(sym, o, h, l)
             p = self.pos[sym]
             if p["side"]:
                 f = p["size"] * c * self.funding
@@ -285,6 +319,7 @@ class BybitSim(SimExchange):
                     self._close(sym, min(o, p["stop"]), t, "stop")
                 elif p["side"] < 0 and h >= p["stop"]:
                     self._close(sym, max(o, p["stop"]), t, "stop")
+            self._tp_check(sym, o, h, l)
             p = self.pos[sym]
             if p["side"]:
                 f = p["size"] * c * self.funding
@@ -344,6 +379,8 @@ class HourlyBybitSim(BybitSim):
                         self._close(s, min(b["open"], p["stop"]), t, "stop")
                     elif p["side"] < 0 and b["high"] >= p["stop"]:
                         self._close(s, max(b["open"], p["stop"]), t, "stop")
+                if p:
+                    self._tp_check(s, b["open"], b["high"], b["low"])
                 last[s] = b["close"]
             openp = [s for s in bar if self.pos[s]["side"]]
             if openp:

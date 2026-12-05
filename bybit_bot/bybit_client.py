@@ -160,6 +160,17 @@ class BybitClient:
             "reduceOnly": reduce_only, "positionIdx": 0,
         }, auth=True)
 
+    def take_profit(self, symbol: str, pos_side: int, qty: float, price: float) -> str:
+        """Часткова фіксація прибутку: лімітний reduce-only ордер (комісія maker).
+        Bybit сам скасовує reduce-only ордери, коли позиція закрита. Повертає orderId."""
+        res = self._request("POST", "/v5/order/create", {
+            "category": "linear", "symbol": symbol,
+            "side": "Sell" if pos_side > 0 else "Buy",
+            "orderType": "Limit", "qty": str(qty), "price": str(price),
+            "timeInForce": "GTC", "reduceOnly": True, "positionIdx": 0,
+        }, auth=True)
+        return res.get("orderId", "")
+
     def best_bid_ask(self, symbol: str) -> tuple[float, float]:
         res = self._request("GET", "/v5/market/orderbook", {"category": "linear", "symbol": symbol, "limit": 1})
         return float(res["b"][0][0]), float(res["a"][0][0])

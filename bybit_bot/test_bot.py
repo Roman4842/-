@@ -486,3 +486,20 @@ def test_threat_guard_detects_dangerous_news():
     acts = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None,
                guards=[ThreatGuard(source=lambda: calm)]).step()
     assert acts[-1]["action"] == "enter"
+
+
+def test_take_profit_partial_on_sim():
+    import pandas as pd
+    from sim import SimExchange
+    idx = pd.date_range("2024-01-01", periods=3, freq="D")
+    df = pd.DataFrame({"open": [100, 100, 110], "high": [101, 112, 111], "low": [99, 99, 109],
+                       "close": [100, 110, 110], "volume": 1}, index=idx)
+    ex = SimExchange({"X": df}, 1000.0, slippage=0.0, fee=0.0, maker_fee=0.0, funding_per_8h=0.0)
+    ex.advance(idx[0]); ex.set_leverage("X", 2)
+    ex.market_order("X", 1, 2.0, stop_loss=90)
+    ex.take_profit("X", 1, 1.0, 108)
+    ex.advance(idx[1])
+    assert ex.pos["X"]["size"] == pytest.approx(1.0)
+    assert ex.cash == pytest.approx(1000 + 8)          # +8 з половини позиції
+    ex.market_order("X", -1, 1.0, reduce_only=True); ex.advance(idx[2])
+    assert ex.pos["X"]["side"] == 0 and "X" not in ex.tp
