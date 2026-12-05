@@ -74,10 +74,19 @@ class BybitClient:
                 r.raise_for_status()
                 data = r.json()
                 break
-            except (requests.ConnectionError, requests.Timeout):
+            except (requests.ConnectionError, requests.Timeout) as e:
                 if attempt == 3:
-                    raise
+                    raise BybitError(-2, f"мережа недоступна: {e}") from e
                 time.sleep(2 ** attempt)
+            except requests.HTTPError as e:
+                code = e.response.status_code if e.response is not None else 0
+                if code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(2 ** attempt)
+                    continue
+                hint = " (403: доступ з цієї країни/IP заблоковано Bybit)" if code == 403 else ""
+                raise BybitError(-3, f"HTTP {code}{hint}") from e
+            except ValueError as e:
+                raise BybitError(-4, f"некоректна відповідь: {e}") from e
         if data.get("retCode") != 0:
             raise BybitError(data.get("retCode"), data.get("retMsg", ""))
         return data["result"]

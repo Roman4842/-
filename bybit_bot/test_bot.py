@@ -268,3 +268,30 @@ def test_trail_atr_cap_tightens_stop_when_volatility_explodes():
     loose = trail_stop(-1, 1e9, row, Params(stop_atr=3, trail_atr_cap=0))
     tight = trail_stop(-1, 1e9, row, Params(stop_atr=3, trail_atr_cap=1.5))
     assert loose == pytest.approx(130.0) and tight == pytest.approx(118.0)
+
+
+def test_http_errors_become_bybit_errors_and_dont_stop_other_symbols(monkeypatch):
+    import requests as rq
+    from bybit_client import BybitError
+    import bybit_client
+    monkeypatch.setattr(bybit_client.time, "sleep", lambda s: None)
+
+    class S:
+        def request(self, *a, **k):
+            class R:
+                status_code = 403
+                def raise_for_status(self):
+                    raise rq.HTTPError(response=self)
+            return R()
+    c = BybitClient(session=S())
+    with pytest.raises(BybitError, match="403"):
+        c.klines("BTCUSDT")
+
+    class Half(FakeClient):  # одна монета падає, друга має оброблятись
+        def klines(self, s, *a, **k):
+            if s == "ETHUSDT":
+                raise BybitError(-3, "HTTP 403")
+            return self.df
+    fc = Half(make_df(BREAKOUT))
+    acts = Bot(fc, symbols=["ETHUSDT", "BTCUSDT"], params=P, dry_run=False, state_file=None).step()
+    assert [a["action"] for a in acts] == ["error", "enter"]
