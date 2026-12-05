@@ -139,10 +139,17 @@ class BybitClient:
             "side": "Buy" if side > 0 else "Sell",
             "orderType": "Market", "qty": str(qty),
             "stopLoss": str(stop_loss) if stop_loss else None,
+            # стоп по mark price — не вибиває випадковими «шпильками» last price
+            "slTriggerBy": "MarkPrice" if stop_loss else None,
             "reduceOnly": reduce_only, "positionIdx": 0,
         }, auth=True)
 
     def set_stop(self, symbol: str, stop_loss: float) -> dict:
         return self._request("POST", "/v5/position/trading-stop", {
             "category": "linear", "symbol": symbol, "stopLoss": str(stop_loss),
-            "tpslMode": "Full", "positionIdx": 0}, auth=True)
+            "slTriggerBy": "MarkPrice", "tpslMode": "Full", "positionIdx": 0}, auth=True)
+
+    def position_mode_ok(self, symbol: str) -> bool:
+        """Бот працює лише в one-way режимі (positionIdx=0)."""
+        res = self._request("GET", "/v5/position/list", {"category": "linear", "symbol": symbol}, auth=True)
+        return all(int(p.get("positionIdx", 0)) == 0 for p in res["list"])

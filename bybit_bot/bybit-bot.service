@@ -1,0 +1,16 @@
+# systemd-сервіс для Linux-сервера:
+#   sudo cp bybit-bot.service /etc/systemd/system/ && sudo systemctl enable --now bybit-bot
+#   journalctl -u bybit-bot -f      # логи
+[Unit]
+Description=Bybit futures trend bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/bybit_bot
+EnvironmentFile=/opt/bybit_bot/.env
+ExecStart=/usr/bin/python3 /opt/bybit_bot/bot.py --live --loop
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

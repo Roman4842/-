@@ -228,3 +228,35 @@ def test_live_bot_replay_matches_backtest():
     b = [(t.entry_time, t.side, t.exit_time, t.reason) for t in ex.trades]
     assert len(a) > 20 and a == b
     assert list(ex.equity_curve.values())[-1] == pytest.approx(bt.equity.iloc[-1], rel=1e-3)
+
+
+def test_verify_reattaches_missing_stop(monkeypatch):
+    import bot as botmod
+    monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
+    fc = FakeClient(make_df(BREAKOUT))
+    b = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None)
+    b.verify = True
+    fc.market_order = lambda *a, **k: fc.__dict__.update(pos={"side": 1, "size": 1.0, "stop": None, "entry": 120})
+    acts = b.step()
+    assert [a["action"] for a in acts] == ["stop_reattached", "enter"] and len(fc.stops) == 1
+
+
+def test_verify_reports_unfilled_order(monkeypatch):
+    import bot as botmod
+    monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
+    fc = FakeClient(make_df(BREAKOUT))
+    b = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None)
+    b.verify = True
+    acts = b.step()  # FakeClient не відкриває позицію => має бути помилка
+    assert acts[0]["action"] == "error"
+
+
+def test_preflight_flags_small_capital():
+    from bot import preflight
+
+    class C(FakeClient):
+        def position_mode_ok(self, s): return True
+        def equity_usdt(self): return 1.0
+        def instrument(self, s): return {"qty_step": "0.001", "min_qty": 1.0, "tick": "0.1"}
+    closes = np.r_[np.full(200, 100.0), np.linspace(100, 120, 10)]
+    assert preflight(C(make_df(closes)), symbols=["BTCUSDT"]) is False

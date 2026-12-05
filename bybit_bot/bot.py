@@ -54,6 +54,8 @@ class Bot:
         self.state_file = state_file
         self.notify = notifier or (lambda text: None)
         self.state = self._load_state()
+        # після ордера на справжній біржі перевіряємо, що позиція/стоп дійсно є
+        self.verify = isinstance(client, BybitClient)
         self.actions: list[dict] = []  # журнал рішень (для тестів і логів)
 
     # ------------------------------------------------------------- стан
@@ -77,6 +79,20 @@ class Bot:
         if kind in ("enter", "exit", "halt", "error"):
             self.notify(("[DRY] " if self.dry else "") + json.dumps(rec, default=str, ensure_ascii=False))
         return rec
+
+    def _verify(self, sym: str, expect_side: int, stop: float | None = None, tries: int = 5):
+        """Переконатися, що ордер виконано; якщо стоп не прикріпився — поставити його."""
+        if not self.verify:
+            return
+        for _ in range(tries):
+            time.sleep(1.0)
+            pos = self.c.position(sym)
+            if pos["side"] == expect_side:
+                if expect_side != 0 and pos["stop"] is None and stop:
+                    self.c.set_stop(sym, stop)
+                    self._act("stop_reattached", symbol=sym, stop=stop)
+                return
+        self._act("error", symbol=sym, error=f"позиція не відповідає очікуваній (side={expect_side})")
 
     def step(self) -> list[dict]:
         """Один прохід по всіх монетах. Викликати після закриття денної свічки."""
@@ -115,6 +131,7 @@ class Bot:
             if exit_signal(row, side):
                 if not self.dry:
                     self.c.market_order(sym, -side, pos["size"], reduce_only=True)
+                    self._verify(sym, expect_side=0)
                 return self._act("exit", symbol=sym, side=side, qty=pos["size"], price=row["close"])
             cur = pos["stop"] if pos["stop"] else row["close"] - side * self.p.stop_atr * row["atr"]
             new_stop = round_step(trail_stop(side, cur, row, self.p), inst["tick"])
@@ -141,7 +158,37 @@ class Bot:
         if not self.dry:
             self.c.set_leverage(sym, self.p.max_leverage)
             self.c.market_order(sym, sig, qty, stop_loss=stop)
+            self._verify(sym, expect_side=sig, stop=stop)
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop)
+
+
+def preflight(client: BybitClient, symbols=SYMBOLS) -> bool:
+    """Перевірка перед стартом. Повертає True, якщо все гаразд."""
+    ok = True
+
+    def line(good: bool, text: str):
+        nonlocal ok
+        ok = ok and bool(good)
+        print(("✅ " if good else "❌ ") + text)
+    try:
+        for s in symbols:
+            df = client.klines(s, "D", limit=10)
+            line(len(df) > 0, f"{s}: свічки отримано, остання закрита {df.index[-1].date()}")
+        eq = client.equity_usdt()
+        line(eq > 0, f"Капітал: {eq:.2f} USDT")
+        for s in symbols:
+            line(client.position_mode_ok(s), f"{s}: one-way режим позицій")
+            inst = client.instrument(s)
+            df = client.klines(s, "D", limit=PARAMS.trend_len * 3)
+            from strategy import add_indicators as ai
+            row = ai(df, PARAMS).iloc[-1]
+            q = position_qty(eq / len(symbols), row["close"], row["atr"], PARAMS)
+            line(q >= inst["min_qty"], f"{s}: розмір угоди {q:.6f} ≥ мінімум {inst['min_qty']}"
+                 + ("" if q >= inst["min_qty"] else " — замалий капітал для цієї монети"))
+    except BybitError as e:
+        line(False, f"Помилка API: {e}")
+    print("Готово до роботи" if ok else "Є проблеми — виправте перед запуском")
+    return ok
 
 
 def telegram_notifier():
@@ -172,6 +219,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="реально відправляти ордери")
     ap.add_argument("--loop", action="store_true", help="працювати постійно (раз на добу о 00:02 UTC)")
+    ap.add_argument("--check", action="store_true", help="перевірити ключі, баланс і режим позицій")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -179,6 +227,8 @@ def main():
     testnet = os.environ.get("BYBIT_TESTNET", "1") != "0"
     client = BybitClient(os.environ.get("BYBIT_API_KEY", ""), os.environ.get("BYBIT_API_SECRET", ""),
                          testnet=testnet)
+    if args.check:
+        raise SystemExit(0 if preflight(client) else 1)
     bot = Bot(client, dry_run=not args.live, notifier=telegram_notifier())
     log.info("Старт: %s, %s", "TESTNET" if testnet else "!!! MAINNET (реальні гроші) !!!",
              "LIVE" if args.live else "DRY-RUN")
