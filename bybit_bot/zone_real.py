@@ -1,4 +1,4 @@
-"""Справжній бот volume + самонавчання з фільтром зони обсягу (BybitSim, $105.28, плече до 25x).
+"""Справжній бот volume + самонавчання з фільтрами зони обсягу і настрою новин (BybitSim, $105.28, плече до 25x).
 python zone_real.py"""
 import logging
 from concurrent.futures import ProcessPoolExecutor
@@ -11,7 +11,9 @@ from grow_max import SPECS
 SETS = {"ADA+AVAX+LTC": ["ADAUSDT", "AVAXUSDT", "LTCUSDT"], "DOT+BCH+ADA": ["DOTUSDT", "BCHUSDT", "ADAUSDT"],
         "6 монет": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT"],
         "BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
-VARS = {"зона ×0.5, 8%": (0.08, {"zone_days": 30, "zone_out_mult": 0.5}),
+VARS = {"зона + новини проти ×0.5": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "news": "x", "news_against_mult": 0.5}),
+        "зона + новини проти пропуск": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "news": "x", "news_against_mult": 0.0}),
+        "зона ×0.5, 8%": (0.08, {"zone_days": 30, "zone_out_mult": 0.5}),
         "зона ×0.5, 10%": (0.10, {"zone_days": 30, "zone_out_mult": 0.5}),
         "зона ×0.5, 12%, тепло 36%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "max_heat": 0.36}),
         "без зони, 12%": (0.12, {}), "зона: порожнеча ×0.5, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5}),
@@ -29,6 +31,11 @@ def run(args):
     logging.getLogger("bot").setLevel(logging.CRITICAL)
     botmod.MAX_DRAWDOWN = 0.99
     syms = SETS[setname]; risk, kw = VARS[var]
+    if kw.get("news"):
+        import json
+        S = pd.Series({pd.Timestamp(x["date"]): x["normalized"] for x in
+                       json.load(open("data/eodhd/btc_sent.json"))["BTC-USD.CC"]})
+        kw = {**kw, "news": lambda day: S.get(pd.Timestamp(day))}
     data = {s: it.load_h(s) for s in syms}
     ex = BybitSim(data, 105.28, specs=SPECS, bar_hours=1.0)
     b = Bot(ex, symbols=syms, params=Params(**{**PARAMS.to_dict(), "risk_per_trade": risk, "max_leverage": 25}),
@@ -51,7 +58,7 @@ if __name__ == "__main__":
     which = sys.argv[1:] or list(SETS)
     def ok(s, v):
         if s == "6 монет": return True
-        return v in ("без зони, 12%", "зона: порожнеча ×0.5, 12%")
+        return v in ("зона: порожнеча ×0.5, 12%", "зона + новини проти ×0.5", "зона + новини проти пропуск")
     jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in which for v in VARS if ok(s, v)]
     with ProcessPoolExecutor(4) as pool:
         res = list(pool.map(run, jobs))

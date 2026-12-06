@@ -48,6 +48,26 @@ MAX_ADVERSE_FUNDING = 0.0005
 MAX_DRAWDOWN = 0.25
 
 
+class EodhdNews:
+    """Денний настрій новин про BTC з EODHD (/api/sentiments). Помилка мережі → None (фільтр не діє)."""
+
+    def __init__(self, key: str = "demo"):
+        self.key, self._cache = key, {}
+
+    def __call__(self, day) -> float | None:
+        day = pd.Timestamp(day).strftime("%Y-%m-%d")
+        if day not in self._cache:
+            import requests
+            try:
+                r = requests.get("https://eodhd.com/api/sentiments", timeout=10, params={
+                    "s": "BTC-USD.CC", "from": day, "to": day, "api_token": self.key, "fmt": "json"}).json()
+                rows = r.get("BTC-USD.CC", []) if isinstance(r, dict) else []
+                self._cache[day] = float(rows[0]["normalized"]) if rows else None
+            except Exception:
+                return None
+        return self._cache[day]
+
+
 class Bot:
     def __init__(self, client: BybitClient, symbols=SYMBOLS, params: Params = PARAMS, dry_run: bool = True,
                  state_file: str | None = "bot_state.json", notifier=None,
@@ -58,7 +78,8 @@ class Bot:
                  vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
                  vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0,
                  learn_months: int = 0, cons_thr: float = 0.7, cons_stop: float = 2.0, cons_trail: float = 3.0,
-                 cons_bars: int = 30, zone_days: int = 0, zone_out_mult: float = 0.5):
+                 cons_bars: int = 30, zone_days: int = 0, zone_out_mult: float = 0.5,
+                 news=None, news_against_mult: float = 0.5):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -85,6 +106,9 @@ class Bot:
         # зона обсягу (research_zone_filter.py): пробій у «порожнечу» за межі zone_days-денного профілю
         # (попереду немає торгованого обсягу) → розмір × zone_out_mult (0 = пропустити); 0 днів = вимк.
         self.zone_days, self.zone_out_mult = zone_days, zone_out_mult
+        # настрій новин (research_sentiment.py): news(день) → настрій BTC за цей день (EODHD) або None;
+        # якщо вчорашні новини проти угоди (≤ 0) → розмір × news_against_mult; немає даних → без змін
+        self.news, self.news_against_mult = news, news_against_mult
         self.cons_thr, self.cons_stop, self.cons_trail, self.cons_bars = cons_thr, cons_stop, cons_trail, cons_bars
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
@@ -306,6 +330,13 @@ class Bot:
                     return self._act("skip_zone", symbol=sym, side=sig, mode="volume")
                 mult *= self.zone_out_mult
                 self._act("zone_empty", symbol=sym, side=sig, mult=self.zone_out_mult)
+        if self.news is not None:
+            snt = self.news(bar.normalize() - pd.Timedelta(days=1))
+            if snt is not None and sig * snt <= 0:
+                if self.news_against_mult <= 0:
+                    return self._act("skip_news", symbol=sym, side=sig, sentiment=snt, mode="volume")
+                mult *= self.news_against_mult
+                self._act("news_against", symbol=sym, side=sig, sentiment=snt, mult=self.news_against_mult)
         stop_dist = self.vol_stop_atr * h_a
         qty = round_step(min(capital * self.p.risk_per_trade / stop_dist, capital * self.p.max_leverage / price) * mult,
                          inst["qty_step"])
@@ -691,7 +722,9 @@ def main():
               vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")),
               learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")),
               zone_days=int(os.environ.get("BOT_ZONE_DAYS", "30")),            # research_zone_filter.py
-              zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")))
+              zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")),
+              news=EodhdNews(os.environ.get("BOT_EODHD_KEY", "demo")) if os.environ.get("BOT_NEWS", "1") != "0" else None,
+              news_against_mult=float(os.environ.get("BOT_NEWS_AGAINST_MULT", "0.5")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))
