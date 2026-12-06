@@ -1,5 +1,5 @@
 """Який ризик на угоду дає найбільше? Справжній бот (volume + самонавчання) на BybitSim, $105.28,
-плече до 25x, ризик 5–30%, чотири різні дати старту. python risk_learn.py"""
+плече до 25x, ризик 10–30%, чотири різні дати старту. python risk_learn.py"""
 import logging
 from concurrent.futures import ProcessPoolExecutor
 
@@ -9,7 +9,7 @@ import intraday as it
 from grow_max import SPECS
 
 SYMS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-RISKS = (0.05, 0.10, 0.15, 0.20, 0.30)
+RISKS = (0.10, 0.12, 0.15, 0.20, 0.25, 0.30)
 STARTS = ("2024-01-01", "2024-07-01", "2025-01-01", "2025-07-01")
 
 
