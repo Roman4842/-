@@ -690,7 +690,7 @@ def main():
               vol_min_body=float(os.environ.get("BOT_MIN_BODY_ATR", "2.05")),   # фільтр імпульсу (diagnose_volume.py)
               vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")),
               learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")),
-              zone_days=int(os.environ.get("BOT_ZONE_DAYS", "0")),            # research_zone_filter.py
+              zone_days=int(os.environ.get("BOT_ZONE_DAYS", "30")),            # research_zone_filter.py
               zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
