@@ -678,3 +678,21 @@ def test_eodhd_news_network_error_returns_none(monkeypatch):
         raise requests.ConnectionError("offline")
     monkeypatch.setattr(requests, "get", boom)
     assert botmod.EodhdNews("x")("2026-01-01") is None
+
+
+def test_circuit_breaker_blocks_after_streak_and_month_loss():
+    b = Bot(_breakout_setup(), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+            cb_streak=2, cb_cool_h=24, cb_month=0.25)
+    b._equity = 1000.0
+    b._cb_update(1000.0)
+    cb = b.state["cb"]
+    cb["open"] = {"BTCUSDT": 1100.0}; cb["streak"] = 1          # друга збиткова угода закрилась
+    b._cb_update(1000.0)
+    assert b._cb_block() == "cooldown"
+    cb["cool_until"] = None
+    assert b._cb_block() is None
+    b._equity = 700.0                                            # −30% від початку місяця
+    assert b._cb_block() == "month"
+    cb["mo_eq"] = 10 * b.c.equity_usdt()                         # step() бере капітал з біржі
+    acts = b.step()
+    assert any(a["action"] == "skip_cb" for a in acts)
