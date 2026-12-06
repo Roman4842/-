@@ -8,8 +8,13 @@ import pandas as pd
 import intraday as it
 from grow_max import SPECS
 
-SETS = {"BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
-VARS = {"без зони, 12%": (0.12, {}), "зона: порожнеча ×0.5, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5}),
+SETS = {"ADA+AVAX+LTC": ["ADAUSDT", "AVAXUSDT", "LTCUSDT"], "DOT+BCH+ADA": ["DOTUSDT", "BCHUSDT", "ADAUSDT"],
+        "6 монет": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT"],
+        "BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
+VARS = {"зона ×0.5, 8%": (0.08, {"zone_days": 30, "zone_out_mult": 0.5}),
+        "зона ×0.5, 10%": (0.10, {"zone_days": 30, "zone_out_mult": 0.5}),
+        "зона ×0.5, 12%, тепло 36%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "max_heat": 0.36}),
+        "без зони, 12%": (0.12, {}), "зона: порожнеча ×0.5, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5}),
         "зона: порожнеча пропуск, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.0}),
         "зона: порожнеча ×0.5, 15%": (0.15, {"zone_days": 30, "zone_out_mult": 0.5}),
         "зона: порожнеча пропуск, 18%": (0.18, {"zone_days": 30, "zone_out_mult": 0.0})}
@@ -41,8 +46,13 @@ def run(args):
         "  ".join(f"{d.year}: {x*100:+.0f}%" for d, x in y.items())
 
 
+import sys
 if __name__ == "__main__":
-    jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in SETS for v in VARS]
+    which = sys.argv[1:] or list(SETS)
+    def ok(s, v):
+        if s == "6 монет": return True
+        return v in ("без зони, 12%", "зона: порожнеча ×0.5, 12%")
+    jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in which for v in VARS if ok(s, v)]
     with ProcessPoolExecutor(4) as pool:
         res = list(pool.map(run, jobs))
     cur = None
