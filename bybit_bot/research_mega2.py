@@ -39,7 +39,7 @@ def features(sym):
         seen = set()
         for L in (None,) + LENS:
             try:
-                r = getattr(df.ta, name)() if L is None else getattr(df.ta, name)(length=L)
+                r = getattr(df.copy().ta, name)() if L is None else getattr(df.copy().ta, name)(length=L)
             except Exception:
                 continue
             if r is None:
@@ -51,7 +51,7 @@ def features(sym):
             seen.add(sig)
             for c in r.columns:
                 add(f"pta:{name}:{c}", r[c])
-    inp = {"open": df.open.values, "high": df.high.values, "low": df.low.values, "close": df.close.values,
+    inp = {"open": df.open.values.copy(), "high": df.high.values, "low": df.low.values, "close": df.close.values,
            "volume": df.volume.values.astype(float)}
     for fn in talib.get_functions():
         if fn in ("MAVP",):

@@ -27,7 +27,7 @@ def features(sym):
     cols = {}
     for name in sorted(n for n in dir(df.ta) if not n.startswith("_") and n not in SKIP):
         try:
-            r = getattr(df.ta, name)()
+            r = getattr(df.copy().ta, name)()
         except Exception:
             continue
         if r is None:
