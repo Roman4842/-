@@ -609,3 +609,25 @@ def test_consensus_mode_enters_on_cross_and_trails(monkeypatch):
     b.state["last_bar"] = {}
     a2 = b.step()[0]
     assert a2["action"] == "trail_stop" and a2["new"] > 100.0
+
+
+def test_volume_zone_skips_breakout_into_empty_space():
+    import numpy as np
+    import pandas as pd
+    n = 800
+    idx = pd.date_range("2026-01-01", periods=n, freq="h")
+    close = np.linspace(100, 110, n); close[-1] = 125          # пробій вище за ВЕСЬ 30-денний діапазон
+    vol = np.ones(n); vol[-1] = 10
+    op = close - 0.1; op[-1] = 110.0
+    h = pd.DataFrame({"open": op, "high": close + 0.2, "low": close - 0.3, "close": close, "volume": vol}, index=idx)
+    d = pd.DataFrame({"open": 1, "high": 1, "low": 1, "close": np.linspace(50, 110, 150), "volume": 1},
+                     index=pd.date_range("2025-08-01", periods=150, freq="D"))
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            return h.tail(limit) if interval == "60" else d
+    b = Bot(C(h), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+            zone_days=30, zone_out_mult=0.0)
+    acts = b.step()
+    assert any(a["action"] == "skip_zone" for a in acts)
+    assert b._volume_ahead("BTCUSDT", -1, 105.0, 2.0) > 0      # униз — у торговану зону

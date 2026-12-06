@@ -25,6 +25,7 @@ import logging
 import os
 import time
 
+import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
 
@@ -57,7 +58,7 @@ class Bot:
                  vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
                  vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0,
                  learn_months: int = 0, cons_thr: float = 0.7, cons_stop: float = 2.0, cons_trail: float = 3.0,
-                 cons_bars: int = 30):
+                 cons_bars: int = 30, zone_days: int = 0, zone_out_mult: float = 0.5):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -81,6 +82,9 @@ class Bot:
         # самонавчання (learner.py): щомісяця підбирати vol_n/vol_mult/фільтр на останніх learn_months місяцях
         self.learn_months = learn_months
         # режим "consensus" (4h, indicators.py): поріг голосів, стоп/трейл у ATR, макс. тривалість у свічках
+        # зона обсягу (research_zone_filter.py): пробій у «порожнечу» за межі zone_days-денного профілю
+        # (попереду немає торгованого обсягу) → розмір × zone_out_mult (0 = пропустити); 0 днів = вимк.
+        self.zone_days, self.zone_out_mult = zone_days, zone_out_mult
         self.cons_thr, self.cons_stop, self.cons_trail, self.cons_bars = cons_thr, cons_stop, cons_trail, cons_bars
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
@@ -295,6 +299,13 @@ class Bot:
         mult = self._mult[0] if sig > 0 else self._mult[1]
         if mult <= 0:
             return self._act("skip_agents", symbol=sym, side=sig)
+        if self.zone_days:
+            ahead = self._volume_ahead(sym, sig, price, h_a)
+            if ahead == 0.0:
+                if self.zone_out_mult <= 0:
+                    return self._act("skip_zone", symbol=sym, side=sig, mode="volume")
+                mult *= self.zone_out_mult
+                self._act("zone_empty", symbol=sym, side=sig, mult=self.zone_out_mult)
         stop_dist = self.vol_stop_atr * h_a
         qty = round_step(min(capital * self.p.risk_per_trade / stop_dist, capital * self.p.max_leverage / price) * mult,
                          inst["qty_step"])
@@ -323,6 +334,21 @@ class Bot:
         self.state.setdefault("vol_dist", {})[sym] = stop_dist
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode="volume",
                          **({"note": note} if note else {}))
+
+    def _volume_ahead(self, sym, side, price, a, bins=48):
+        """Частка обсягу профілю за zone_days днів у смузі [ціна, ціна ± 4 ATR] у бік угоди (0 = «порожнеча»)."""
+        n = self.zone_days * 24
+        d = self.c.klines(sym, "60", limit=n + 1).iloc[:-1]      # без свічки пробою
+        if len(d) < n // 2:
+            return None
+        lo, hi = float(d["low"].min()), float(d["high"].max())
+        if hi <= lo:
+            return None
+        idx = np.clip(((d["close"].to_numpy() - lo) / (hi - lo) * bins).astype(int), 0, bins - 1)
+        vol = np.bincount(idx, weights=d["volume"].to_numpy(), minlength=bins)
+        mid = lo + (np.arange(bins) + 0.5) * (hi - lo) / bins
+        a0, a1 = sorted((price, price + side * 4 * a))
+        return float(vol[(mid >= a0) & (mid <= a1)].sum() / vol.sum())
 
     def _handle_consensus(self, sym: str, capital: float):
         """Режим "consensus" (4h): 24 індикатори голосують (indicators.py); вхід при перетині ±cons_thr,
@@ -663,7 +689,9 @@ def main():
               vol_be_r=float(os.environ.get("BOT_BREAKEVEN_R", "1")),
               vol_min_body=float(os.environ.get("BOT_MIN_BODY_ATR", "2.05")),   # фільтр імпульсу (diagnose_volume.py)
               vol_min_brk=float(os.environ.get("BOT_MIN_BREAK_ATR", "1.02")),
-              learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")))   # 0 = вимк. (research_adaptive.py)
+              learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")),
+              zone_days=int(os.environ.get("BOT_ZONE_DAYS", "0")),            # research_zone_filter.py
+              zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))

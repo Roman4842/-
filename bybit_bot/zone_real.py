@@ -1,0 +1,52 @@
+"""Справжній бот volume + самонавчання з фільтром зони обсягу (BybitSim, $105.28, плече до 25x).
+python zone_real.py"""
+import logging
+from concurrent.futures import ProcessPoolExecutor
+
+import pandas as pd
+
+import intraday as it
+from grow_max import SPECS
+
+SETS = {"BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
+VARS = {"без зони, 12%": (0.12, {}), "зона: порожнеча ×0.5, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5}),
+        "зона: порожнеча пропуск, 12%": (0.12, {"zone_days": 30, "zone_out_mult": 0.0}),
+        "зона: порожнеча ×0.5, 15%": (0.15, {"zone_days": 30, "zone_out_mult": 0.5}),
+        "зона: порожнеча пропуск, 18%": (0.18, {"zone_days": 30, "zone_out_mult": 0.0})}
+
+
+def run(args):
+    start, setname, var = args
+    import bot as botmod
+    from bot import Bot, PARAMS
+    from sim import BybitSim
+    from strategy import Params
+    logging.getLogger("bot").setLevel(logging.CRITICAL)
+    botmod.MAX_DRAWDOWN = 0.99
+    syms = SETS[setname]; risk, kw = VARS[var]
+    data = {s: it.load_h(s) for s in syms}
+    ex = BybitSim(data, 105.28, specs=SPECS, bar_hours=1.0)
+    b = Bot(ex, symbols=syms, params=Params(**{**PARAMS.to_dict(), "risk_per_trade": risk, "max_leverage": 25}),
+            dry_run=False, state_file=None, use_limit=False, mode="volume", vol_min_body=2.05, vol_min_brk=1.02,
+            learn_months=6, **kw)
+    for t in data[syms[0]].index:
+        ex.advance(t)
+        if t >= pd.Timestamp(start):
+            b.step()
+            if ex.liquidated:
+                break
+    eq = pd.Series(ex.equity_curve); eq = eq[eq.index >= start]
+    y = eq.resample("YE").last(); y = pd.concat([pd.Series([105.28], [eq.index[0]]), y]).pct_change().dropna()
+    return args, eq.iloc[-1], eq.min(), (eq / eq.cummax() - 1).min() * 100, len(ex.trades), ex.liquidated, \
+        "  ".join(f"{d.year}: {x*100:+.0f}%" for d, x in y.items())
+
+
+if __name__ == "__main__":
+    jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in SETS for v in VARS]
+    with ProcessPoolExecutor(4) as pool:
+        res = list(pool.map(run, jobs))
+    cur = None
+    for (st, s, v), fin, low, dd, n, liq, ys in res:
+        if (st, s) != cur:
+            cur = (st, s); print(f"\n=== {s}, з {st} до 2026-12-05 (BybitSim, $105.28) ===")
+        print(f"  {v:30s} {'ЛІКВІДАЦІЯ' if liq else f'${fin:,.0f}':>9}  найнижче ${low:5,.0f}  просадка {dd:4.0f}%  угод {n:3d}  [{ys}]")
