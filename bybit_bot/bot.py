@@ -771,7 +771,11 @@ def main():
               zone_days=int(os.environ.get("BOT_ZONE_DAYS", "30")),            # research_zone_filter.py
               zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")),
               news=EodhdNews(os.environ.get("BOT_EODHD_KEY", "demo")) if os.environ.get("BOT_NEWS", "0") == "1" else None,
-              news_against_mult=float(os.environ.get("BOT_NEWS_AGAINST_MULT", "0.5")))
+              news_against_mult=float(os.environ.get("BOT_NEWS_AGAINST_MULT", "0.5")),
+              cb_streak=int(os.environ.get("BOT_CB_STREAK", "2")),                 # зп: правила скілу drawdown-circuit-breaker
+              cb_cool_h=float(os.environ.get("BOT_CB_COOL_H", "24")),
+              cb_week=float(os.environ.get("BOT_CB_WEEK_PCT", "5")) / 100,
+              cb_month=float(os.environ.get("BOT_CB_MONTH_PCT", "8")) / 100)
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))
