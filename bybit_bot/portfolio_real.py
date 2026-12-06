@@ -44,11 +44,11 @@ def stats(eq):
 
 if __name__ == "__main__":
     jobs = [(m, tuple(sy), st, r, cap) for m in ("volume", "consensus") for sy in (COINS, MAIN)
-            for st in ("2024-01-01", "2025-01-01") for r in (0.05,) for cap in (52.64, 500.0)]
+            for st in ("2024-01-01", "2025-01-01") for r in (0.05,) for cap in (52.64,)]
     with ProcessPoolExecutor() as pool:
         R = {a: (e, n) for a, e, n in pool.map(leg, jobs)}
     pd.to_pickle(R, "/tmp/claude-0/s/789596385157/scratchpad/portfolio_real.pkl")
-    for cap in (52.64, 500.0):
+    for cap in (52.64,):
         for sy, nm in ((tuple(COINS), "11 монет"), (tuple(MAIN), "BTC+ETH+SOL")):
             for st in ("2024-01-01", "2025-01-01"):
                 print(f"\n=== {nm}, з {st}, ризик 5%, рахунок ${cap*2:,.0f} (два субрахунки навпіл) ===")
