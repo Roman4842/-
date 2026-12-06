@@ -723,7 +723,7 @@ def main():
               learn_months=int(os.environ.get("BOT_SELF_LEARN_MONTHS", "6")),
               zone_days=int(os.environ.get("BOT_ZONE_DAYS", "30")),            # research_zone_filter.py
               zone_out_mult=float(os.environ.get("BOT_ZONE_OUT_MULT", "0.5")),
-              news=EodhdNews(os.environ.get("BOT_EODHD_KEY", "demo")) if os.environ.get("BOT_NEWS", "1") != "0" else None,
+              news=EodhdNews(os.environ.get("BOT_EODHD_KEY", "demo")) if os.environ.get("BOT_NEWS", "0") == "1" else None,
               news_against_mult=float(os.environ.get("BOT_NEWS_AGAINST_MULT", "0.5")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
