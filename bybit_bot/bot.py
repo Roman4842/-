@@ -79,7 +79,8 @@ class Bot:
                  vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0,
                  learn_months: int = 0, cons_thr: float = 0.7, cons_stop: float = 2.0, cons_trail: float = 3.0,
                  cons_bars: int = 30, zone_days: int = 0, zone_out_mult: float = 0.5,
-                 news=None, news_against_mult: float = 0.5):
+                 news=None, news_against_mult: float = 0.5,
+                 cb_streak: int = 0, cb_cool_h: float = 24.0, cb_week: float = 0.0, cb_month: float = 0.0):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -109,6 +110,10 @@ class Bot:
         # настрій новин (research_sentiment.py): news(день) → настрій BTC за цей день (EODHD) або None;
         # якщо вчорашні новини проти угоди (≤ 0) → розмір × news_against_mult; немає даних → без змін
         self.news, self.news_against_mult = news, news_against_mult
+        # запобіжник просадки (скіл drawdown-circuit-breaker): cb_streak збиткових угод поспіль → пауза cb_cool_h год;
+        # втрата cb_week (частка) від капіталу на початок тижня / cb_month — від початку місяця → без нових угод до
+        # наступного тижня / місяця. 0 = вимк. Результат угоди — зміна капіталу від входу до закриття (наближено).
+        self.cb_streak, self.cb_cool_h, self.cb_week, self.cb_month = cb_streak, cb_cool_h, cb_week, cb_month
         self.cons_thr, self.cons_stop, self.cons_trail, self.cons_bars = cons_thr, cons_stop, cons_trail, cons_bars
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
@@ -177,6 +182,7 @@ class Bot:
         if dd >= MAX_DRAWDOWN and not st.get("halted"):
             st["halted"] = True
             self._act("halt", equity=equity, peak=st["peak_equity"], drawdown=round(dd, 3))
+        self._cb_update(equity)
         self._mult = (1.0, 1.0)
         if self.coord is not None:
             ml, ms, ops = self.coord.decide(pd.Timestamp.now(tz="UTC").normalize())
@@ -318,6 +324,9 @@ class Bot:
             return self._act("skip_weak", symbol=sym, side=sig, mode="volume")
         if self.state.get("halted"):
             return self._act("skip_halted", symbol=sym, side=sig)
+        why = self._cb_block()
+        if why:
+            return self._act("skip_cb", symbol=sym, side=sig, rule=why)
         if sig * self.c.funding_rate(sym) > MAX_ADVERSE_FUNDING:
             return self._act("skip_funding", symbol=sym, side=sig)
         mult = self._mult[0] if sig > 0 else self._mult[1]
@@ -363,8 +372,46 @@ class Bot:
             self._verify(sym, expect_side=sig, stop=stop)
         times[sym] = str(bar + pd.Timedelta(hours=1))
         self.state.setdefault("vol_dist", {})[sym] = stop_dist
+        if "cb" in self.state:
+            self.state["cb"]["open"][sym] = self._equity
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode="volume",
                          **({"note": note} if note else {}))
+
+    def _now(self) -> pd.Timestamp:
+        t = getattr(self.c, "t", None)
+        return pd.Timestamp(t) if t is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+
+    def _cb_update(self, equity: float):
+        if not (self.cb_streak or self.cb_week or self.cb_month):
+            return
+        cb = self.state.setdefault("cb", {"open": {}, "streak": 0})
+        now = self._now()
+        wk, mo = str(now.to_period("W")), str(now.to_period("M"))
+        if cb.get("wk") != wk:
+            cb["wk"], cb["wk_eq"] = wk, equity
+        if cb.get("mo") != mo:
+            cb["mo"], cb["mo_eq"] = mo, equity
+        for sym in list(cb["open"]):
+            if self.c.position(sym)["side"] == 0:
+                win = equity >= cb["open"].pop(sym)
+                cb["streak"] = 0 if win else cb["streak"] + 1
+                if self.cb_streak and cb["streak"] >= self.cb_streak:
+                    cb["cool_until"] = str(now + pd.Timedelta(hours=self.cb_cool_h))
+                    cb["streak"] = 0
+                    self._act("cb_cooldown", until=cb["cool_until"])
+
+    def _cb_block(self) -> str | None:
+        cb = self.state.get("cb")
+        if not cb:
+            return None
+        now = self._now()
+        if cb.get("cool_until") and now < pd.Timestamp(cb["cool_until"]):
+            return "cooldown"
+        if self.cb_week and self._equity < cb.get("wk_eq", 0) * (1 - self.cb_week):
+            return "week"
+        if self.cb_month and self._equity < cb.get("mo_eq", 0) * (1 - self.cb_month):
+            return "month"
+        return None
 
     def _volume_ahead(self, sym, side, price, a, bins=48):
         """Частка обсягу профілю за zone_days днів у смузі [ціна, ціна ± 4 ATR] у бік угоди (0 = «порожнеча»)."""

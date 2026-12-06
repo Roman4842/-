@@ -11,7 +11,12 @@ from grow_max import SPECS
 SETS = {"ADA+AVAX+LTC": ["ADAUSDT", "AVAXUSDT", "LTCUSDT"], "DOT+BCH+ADA": ["DOTUSDT", "BCHUSDT", "ADAUSDT"],
         "6 монет": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT"],
         "BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
-VARS = {"зона + новини проти ×0.5": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "news": "x", "news_against_mult": 0.5}),
+VARS = {"зп: скіл (2 збитки→24г, тиж 5%, міс 8%)": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}),
+        "зп: 2 збитки→72г": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 72}),
+        "зп: 3 збитки→тиждень": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 3, "cb_cool_h": 168}),
+        "зп: тиждень −18%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_week": 0.18}),
+        "зп: місяць −25%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_month": 0.25}),
+        "зона + новини проти ×0.5": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "news": "x", "news_against_mult": 0.5}),
         "зона + новини проти пропуск": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "news": "x", "news_against_mult": 0.0}),
         "зона ×0.5, 8%": (0.08, {"zone_days": 30, "zone_out_mult": 0.5}),
         "зона ×0.5, 10%": (0.10, {"zone_days": 30, "zone_out_mult": 0.5}),
@@ -58,7 +63,7 @@ if __name__ == "__main__":
     which = sys.argv[1:] or list(SETS)
     def ok(s, v):
         if s == "6 монет": return True
-        return v in ("зона: порожнеча ×0.5, 12%", "зона + новини проти ×0.5", "зона + новини проти пропуск")
+        return v.startswith("зп:")
     jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in which for v in VARS if ok(s, v)]
     with ProcessPoolExecutor(4) as pool:
         res = list(pool.map(run, jobs))
