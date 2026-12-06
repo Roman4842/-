@@ -56,7 +56,8 @@ class Bot:
                  guards: list | None = None, tp_r: float = 0.0, tp_frac: float = 0.5,
                  vol_n: int = 96, vol_mult: float = 3.0, vol_stop_atr: float = 2.0, vol_hours: int = 120,
                  vol_be_r: float = 1.0, vol_min_body: float = 0.0, vol_min_brk: float = 0.0,
-                 learn_months: int = 0):
+                 learn_months: int = 0, cons_thr: float = 0.7, cons_stop: float = 2.0, cons_trail: float = 3.0,
+                 cons_bars: int = 30):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -79,6 +80,8 @@ class Bot:
         self.vol_min_body, self.vol_min_brk = vol_min_body, vol_min_brk
         # самонавчання (learner.py): щомісяця підбирати vol_n/vol_mult/фільтр на останніх learn_months місяцях
         self.learn_months = learn_months
+        # режим "consensus" (4h, indicators.py): поріг голосів, стоп/трейл у ATR, макс. тривалість у свічках
+        self.cons_thr, self.cons_stop, self.cons_trail, self.cons_bars = cons_thr, cons_stop, cons_trail, cons_bars
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
         self.mode = mode                      # "breakout" (пробій) | "always" (завжди в ринку)
@@ -321,9 +324,88 @@ class Bot:
         return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode="volume",
                          **({"note": note} if note else {}))
 
+    def _handle_consensus(self, sym: str, capital: float):
+        """Режим "consensus" (4h): 24 індикатори голосують (indicators.py); вхід при перетині ±cons_thr,
+        стоп cons_stop×ATR, трейлінг cons_trail×ATR від закриття, вихід через cons_bars свічок."""
+        import indicators
+        from intraday import atr as h_atr
+        df = self.c.klines(sym, "240", limit=400)
+        if len(df) < 260:
+            return self._act("no_data", symbol=sym, bars=len(df))
+        bar = df.index[-1]
+        if self.state["last_bar"].get(sym) == str(bar):
+            return self._act("already_done", symbol=sym, bar=str(bar))
+        self.state["last_bar"][sym] = str(bar)
+        inst = self.c.instrument(sym)
+        pos = self.c.position(sym)
+        price = float(df["close"].iloc[-1])
+        a = float(h_atr(df).iloc[-1])
+        times = self.state.setdefault("entry_bar", {})
+        if pos["side"] != 0:
+            sd = pos["side"]
+            age = int((bar - pd.Timestamp(times.get(sym, str(bar)))) / pd.Timedelta(hours=4)) + 1
+            if age >= self.cons_bars:
+                if not self.dry:
+                    self.c.market_order(sym, -sd, pos["size"], reduce_only=True)
+                    self._verify(sym, expect_side=0)
+                times.pop(sym, None)
+                return self._act("exit", symbol=sym, side=sd, qty=pos["size"], price=price, reason="time", mode="consensus")
+            new = round_step(price - sd * self.cons_trail * a, inst["tick"])
+            if pos["stop"] is None or sd * (new - pos["stop"]) > 0:
+                if not self.dry:
+                    self.c.set_stop(sym, new)
+                return self._act("trail_stop", symbol=sym, side=sd, old=pos["stop"], new=new, mode="consensus")
+            return self._act("hold", symbol=sym, side=sd, bars=age, mode="consensus")
+        times.pop(sym, None)
+        sc = indicators.votes(df).mean(axis=1)
+        s1, s0 = float(sc.iloc[-1]), float(sc.iloc[-2])
+        thr = self.cons_thr
+        sig = 1 if s1 > thr and not s0 > thr else -1 if s1 < -thr and not s0 < -thr else 0
+        if sig == 0:
+            return self._act("flat", symbol=sym, score=round(s1, 2), mode="consensus")
+        if self.state.get("halted"):
+            return self._act("skip_halted", symbol=sym, side=sig)
+        if sig * self.c.funding_rate(sym) > MAX_ADVERSE_FUNDING:
+            return self._act("skip_funding", symbol=sym, side=sig)
+        mult = self._mult[0] if sig > 0 else self._mult[1]
+        if mult <= 0:
+            return self._act("skip_agents", symbol=sym, side=sig)
+        return self._enter_risk(sym, sig, price, self.cons_stop * a, capital, mult, inst, bar + pd.Timedelta(hours=4),
+                                "consensus", score=round(s1, 2))
+
+    def _enter_risk(self, sym, sig, price, stop_dist, capital, mult, inst, t_entry, mode, **extra):
+        qty = round_step(min(capital * self.p.risk_per_trade / stop_dist, capital * self.p.max_leverage / price) * mult,
+                         inst["qty_step"])
+        if self.max_heat > 0 and self._open_risk + qty * stop_dist > self.max_heat * self._equity:
+            qty = round_step(max(self.max_heat * self._equity - self._open_risk, 0) / stop_dist, inst["qty_step"])
+        step = float(inst["qty_step"])
+        min_q = max(inst["min_qty"], round_step(inst.get("min_notional", 5.0) / price + step * 0.999999, inst["qty_step"]))
+        note = None
+        if qty < min_q:
+            budget = self.p.risk_per_trade * self._equity
+            if (self.allow_min_order and self._open_risk + min_q * stop_dist <= budget
+                    and min_q * price <= self._equity * self.p.max_leverage):
+                qty, note = min_q, "min_order"
+            else:
+                return self._act("skip_small", symbol=sym, qty=qty, min_qty=min_q)
+        self._open_risk += qty * stop_dist
+        stop = round_step(price - sig * stop_dist, inst["tick"])
+        if not self.dry:
+            self.c.set_leverage(sym, self.p.max_leverage)
+            if self.use_limit and hasattr(self.c, "limit_then_market"):
+                self.c.limit_then_market(sym, sig, qty, stop_loss=stop, qty_step=inst["qty_step"])
+            else:
+                self.c.market_order(sym, sig, qty, stop_loss=stop)
+            self._verify(sym, expect_side=sig, stop=stop)
+        self.state.setdefault("entry_bar", {})[sym] = str(t_entry)
+        return self._act("enter", symbol=sym, side=sig, qty=qty, price=price, stop=stop, mode=mode,
+                         **extra, **({"note": note} if note else {}))
+
     def _handle(self, sym: str, capital: float):
         if self.mode == "volume":
             return self._handle_volume(sym, capital)
+        if self.mode == "consensus":
+            return self._handle_consensus(sym, capital)
         df = self.c.klines(sym, "D", limit=max(300, self.p.trend_len * 3))
         need = (self.always_slow if self.mode == "always" else max(self.p.trend_len, self.p.entry_len, self.p.atr_len)) + 2
         if len(df) < need:
@@ -608,7 +690,7 @@ def main():
             log.exception("Помилка проходу")
         if not args.loop:
             break
-        if bot.mode == "volume":   # годинний режим: щогодини через хвилину після закриття свічки
+        if bot.mode in ("volume", "consensus"):   # годинний режим: щогодини через хвилину після закриття свічки
             now = datetime.now(timezone.utc)
             wait = 3600 - (now.minute * 60 + now.second) + 60
         else:

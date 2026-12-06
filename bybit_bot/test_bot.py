@@ -583,3 +583,29 @@ def test_learner_choose_uses_only_past_and_min_trades():
     df = df[df.index < "2024-07-01"]
     g, tot, cnt = learner.choose({"BTCUSDT": df}, 6)
     assert g in learner.GRID and cnt >= learner.MIN_TRADES
+
+
+def test_consensus_mode_enters_on_cross_and_trails(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import indicators
+    n = 300
+    idx = pd.date_range("2026-01-01", periods=n, freq="4h")
+    close = np.linspace(100, 130, n)
+    h = pd.DataFrame({"open": close, "high": close + 1, "low": close - 1, "close": close, "volume": 1.0}, index=idx)
+    score = np.zeros(n); score[-1] = 0.8                       # перетин порогу 0.7 угору
+    monkeypatch.setattr(indicators, "votes", lambda df: pd.DataFrame({"a": score[-len(df):]}, index=df.index))
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            assert interval == "240"
+            return h
+    fc = C(h)
+    b = Bot(fc, symbols=["BTCUSDT"], params=P, dry_run=False, state_file=None, mode="consensus", use_limit=False)
+    b.verify = False
+    a = b.step()[0]
+    assert a["action"] == "enter" and a["side"] == 1 and a["stop"] < 130
+    fc.pos = {"side": 1, "size": a["qty"], "stop": 100.0, "entry": 130.0}
+    b.state["last_bar"] = {}
+    a2 = b.step()[0]
+    assert a2["action"] == "trail_stop" and a2["new"] > 100.0

@@ -53,6 +53,17 @@ class SimExchange:
                 self._dcache = (key, part.resample("1D").agg({"open": "first", "high": "max", "low": "min",
                                                               "close": "last", "volume": "sum"}).dropna())
             return self._dcache[1].tail(limit)
+        if interval == "240" and self.bar_hours < 4:   # 4-годинні з годинних: лише завершені
+            done = (self.t + pd.Timedelta(hours=self.bar_hours)).floor("4h")
+            key = (symbol, done)
+            cache = self.__dict__.setdefault("_c4", {})
+            if key not in cache:
+                k = df.index.searchsorted(done)
+                part = df.iloc[max(0, k - int((limit + 2) * 4 / self.bar_hours)):k]
+                cache.clear() if len(cache) > 64 else None
+                cache[key] = part.resample("4h").agg({"open": "first", "high": "max", "low": "min",
+                                                      "close": "last", "volume": "sum"}).dropna()
+            return cache[key].tail(limit)
         return df.iloc[max(0, j - limit):j]
 
     def instrument(self, symbol):
