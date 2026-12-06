@@ -631,3 +631,50 @@ def test_volume_zone_skips_breakout_into_empty_space():
     acts = b.step()
     assert any(a["action"] == "skip_zone" for a in acts)
     assert b._volume_ahead("BTCUSDT", -1, 105.0, 2.0) > 0      # униз — у торговану зону
+
+
+def _breakout_setup():
+    import numpy as np
+    import pandas as pd
+    n = 800
+    idx = pd.date_range("2026-01-01", periods=n, freq="h")
+    close = np.linspace(100, 110, n); close[-1] = 125
+    vol = np.ones(n); vol[-1] = 10
+    op = close - 0.1; op[-1] = 110.0
+    h = pd.DataFrame({"open": op, "high": close + 0.2, "low": close - 0.3, "close": close, "volume": vol}, index=idx)
+    d = pd.DataFrame({"open": 1, "high": 1, "low": 1, "close": np.linspace(50, 110, 150), "volume": 1},
+                     index=pd.date_range("2025-08-01", periods=150, freq="D"))
+
+    class C(FakeClient):
+        def klines(self, s, interval="D", limit=300):
+            return h.tail(limit) if interval == "60" else d
+    return C(h)
+
+
+def test_volume_news_against_skips_or_halves():
+    seen = []
+    b = Bot(_breakout_setup(), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+            news=lambda day: (seen.append(day), -0.3)[1], news_against_mult=0.0)
+    acts = b.step()
+    assert any(a["action"] == "skip_news" for a in acts)
+    assert seen and seen[0].hour == 0                     # питає вчорашній день, без заглядання вперед
+    b = Bot(_breakout_setup(), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+            news=lambda day: -0.3, news_against_mult=0.5)
+    assert any(a["action"] == "news_against" for a in b.step())
+
+
+def test_volume_news_missing_or_for_changes_nothing():
+    for val in (None, 0.4):
+        b = Bot(_breakout_setup(), symbols=["BTCUSDT"], params=P, dry_run=True, state_file=None, mode="volume",
+                news=lambda day, v=val: v, news_against_mult=0.0)
+        acts = b.step()
+        assert not any(a["action"] in ("skip_news", "news_against") for a in acts)
+
+
+def test_eodhd_news_network_error_returns_none(monkeypatch):
+    import requests
+    import bot as botmod
+    def boom(*a, **k):
+        raise requests.ConnectionError("offline")
+    monkeypatch.setattr(requests, "get", boom)
+    assert botmod.EodhdNews("x")("2026-01-01") is None
