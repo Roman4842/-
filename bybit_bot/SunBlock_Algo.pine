@@ -9,7 +9,7 @@
 //     у «порожнечу» (за межі місячного діапазону) — половина (research_zone_filter.py)
 // Самонавчання бота (щомісячний підбір N/обсягу/фільтра) тут не відтворюється — налаштування вводяться вручну.
 // Не порада. Торгувати лише з ризиком, який не шкода втратити.
-indicator("SunBlock Algo", overlay=true, max_boxes_count=200, max_labels_count=300)
+indicator("SunBlock Algo", overlay=true, max_labels_count=300, max_lines_count=300, max_bars_back=1000)
 
 N        = input.int(96, "Канал, свічок")
 volMult  = input.float(3.0, "Обсяг × середній")
@@ -34,19 +34,19 @@ shortS = strong and trend < 0 and close < lo - minBrk * a
 zlo = ta.lowest(low, zoneBars)[1]
 zhi = ta.highest(high, zoneBars)[1]
 
-volumeAhead(side, zlo, zhi) =>
+volumeAhead(side, pLo, pHi) =>
     share = 0.0
-    if zhi > zlo and bar_index > zoneBars
+    if pHi > pLo and bar_index > zoneBars
         prof = array.new_float(bins, 0.0)
         for k = 1 to zoneBars
-            idx = math.min(bins - 1, math.max(0, int((close[k] - zlo) / (zhi - zlo) * bins)))
+            idx = math.min(bins - 1, math.max(0, int((close[k] - pLo) / (pHi - pLo) * bins)))
             array.set(prof, idx, array.get(prof, idx) + volume[k])
         lo4 = side > 0 ? close : close - 4 * a
         hi4 = side > 0 ? close + 4 * a : close
         tot = array.sum(prof)
         s = 0.0
         for j = 0 to bins - 1
-            mid = zlo + (j + 0.5) * (zhi - zlo) / bins
+            mid = pLo + (j + 0.5) * (pHi - pLo) / bins
             if mid >= lo4 and mid <= hi4
                 s += array.get(prof, j)
         share := tot > 0 ? s / tot : 0.0
@@ -59,13 +59,14 @@ if longS or shortS
     side = longS ? 1 : -1
     ahead = volumeAhead(side, zlo, zhi)
     inZone = ahead > 0
-    stop = close - side * stopATR * a
-    txt = (side > 0 ? "ЛОНГ" : "ШОРТ") + "\nстоп " + str.tostring(stop, format.mintick) +
-          (inZone ? "\nстара зона: 100%" : "\nпорожнеча: 50%")
-    label.new(bar_index, side > 0 ? low : high, txt, style=side > 0 ? label.style_label_up : label.style_label_down,
-              color=side > 0 ? (inZone ? color.green : color.new(color.green, 50)) : (inZone ? color.red : color.new(color.red, 50)),
-              textcolor=color.white, size=size.small)
-    line.new(bar_index, stop, bar_index + 24, stop, color=color.orange, style=line.style_dashed)
+    stopLvl = close - side * stopATR * a
+    zoneTxt = inZone ? "\nстара зона: 100%" : "\nпорожнеча: 50%"
+    txt = (side > 0 ? "ЛОНГ" : "ШОРТ") + "\nстоп " + str.tostring(stopLvl, format.mintick) + zoneTxt
+    baseCol = side > 0 ? color.green : color.red
+    labCol = inZone ? baseCol : color.new(baseCol, 50)
+    labStyle = side > 0 ? label.style_label_up : label.style_label_down
+    label.new(bar_index, side > 0 ? low : high, txt, style=labStyle, color=labCol, textcolor=color.white, size=size.small)
+    line.new(bar_index, stopLvl, bar_index + 24, stopLvl, color=color.orange, style=line.style_dashed)
 
 alertcondition(longS, "SunBlock: лонг", "Пробій угору з обсягом за трендом")
 alertcondition(shortS, "SunBlock: шорт", "Пробій униз з обсягом за трендом")
