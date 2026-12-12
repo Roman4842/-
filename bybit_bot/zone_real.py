@@ -13,7 +13,12 @@ SETS = {"BTC": ["BTCUSDT"], "BTC+ETH": ["BTCUSDT", "ETHUSDT"],
         "6 монет": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT"],
         "BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
 CBK = {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}
-VARS = {"бот зараз (зона+зп)": (0.12, CBK),
+Z = {"zone_days": 30, "zone_out_mult": 0.5}
+VARS = {"BTC: без самонавч., без зп": (0.12, {**Z, "learn_months": 0}),
+        "BTC: без самонавч., зп": (0.12, {**CBK, "learn_months": 0}),
+        "BTC: самонавч., без зп": (0.12, Z),
+        "BTC: без самонавч., без зп, сесія": (0.12, {**Z, "learn_months": 0, "sess_from": 7, "sess_to": 21}),
+        "бот зараз (зона+зп)": (0.12, CBK),
         "бот + сесія 07–21 UTC": (0.12, {**CBK, "sess_from": 7, "sess_to": 21}),
         "зп: скіл (2 збитки→24г, тиж 5%, міс 8%)": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}),
         "зп: 2 збитки→72г": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 72}),
@@ -49,7 +54,7 @@ def run(args):
     ex = BybitSim(data, 105.28, specs=SPECS, bar_hours=1.0)
     b = Bot(ex, symbols=syms, params=Params(**{**PARAMS.to_dict(), "risk_per_trade": risk, "max_leverage": 25}),
             dry_run=False, state_file=None, use_limit=False, mode="volume", vol_min_body=2.05, vol_min_brk=1.02,
-            learn_months=6, **kw)
+            **{"learn_months": 6, **kw})
     for t in data[syms[0]].index:
         ex.advance(t)
         if t >= pd.Timestamp(start):
@@ -67,7 +72,7 @@ if __name__ == "__main__":
     which = sys.argv[1:] or list(SETS)
     def ok(s, v):
         if s == "6 монет": return True
-        return v in ("бот зараз (зона+зп)", "бот + сесія 07–21 UTC")
+        return v.startswith("BTC:")
     jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in which for v in VARS if ok(s, v)]
     with ProcessPoolExecutor(4) as pool:
         res = list(pool.map(run, jobs))

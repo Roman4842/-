@@ -7,6 +7,7 @@
 //  4) стоп 2×ATR(24); після +1R стоп у беззбиток; вихід через 120 год
 //  5) зона обсягу: профіль за 30 днів; пробій у «стару зону» (попереду був обсяг) — повний розмір,
 //     у «порожнечу» (за межі місячного діапазону) — половина (research_zone_filter.py)
+//  6) лише свічки 07–21 UTC (Європа + США) — research_btc2.py, профіль BTC
 // Самонавчання бота (щомісячний підбір N/обсягу/фільтра) тут не відтворюється — налаштування вводяться вручну.
 // Не порада. Торгувати лише з ризиком, який не шкода втратити.
 indicator("SunBlock Algo", overlay=true, max_labels_count=300, max_lines_count=300, max_bars_back=1000)
@@ -18,6 +19,9 @@ minBrk   = input.float(1.02, "Закриття за каналом ≥ ATR×")
 stopATR  = input.float(2.0, "Стоп, ATR×")
 zoneBars = input.int(720, "Зона обсягу, свічок (720 = 30 днів на 1h)")
 bins     = input.int(48, "Рівнів у профілі", minval=12, maxval=100)
+useSess  = input.bool(true, "Лише сесія великих гравців (UTC)")
+sessFrom = input.int(7, "Сесія з, год UTC", minval=0, maxval=23)
+sessTo   = input.int(21, "Сесія до, год UTC", minval=1, maxval=24)
 
 a     = ta.atr(24)
 hi    = ta.highest(high, N)[1]
@@ -26,7 +30,9 @@ vavg  = ta.sma(volume, N)[1]
 trend = request.security(syminfo.tickerid, "D", close[1] > ta.ema(close, 50)[1] ? 1 : -1, lookahead=barmerge.lookahead_on)
 
 body   = math.abs(close - open)
-strong = volume > volMult * vavg and body >= minBody * a
+hUTC   = hour(time, "UTC")
+inSess = not useSess or (hUTC >= sessFrom and hUTC < sessTo)
+strong = volume > volMult * vavg and body >= minBody * a and inSess
 longS  = strong and trend > 0 and close > hi + minBrk * a
 shortS = strong and trend < 0 and close < lo - minBrk * a
 
