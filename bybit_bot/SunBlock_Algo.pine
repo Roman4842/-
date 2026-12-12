@@ -1,0 +1,78 @@
+//@version=5
+// SunBlock Algo — алгоритм бота (режим volume) на графіку TradingView. Для годинного графіка (1h).
+// Правила (intraday.py / bot.py, перевірено на 11 монетах 2023–26 на правилах Bybit):
+//  1) боковик = канал за N свічок (за замовчуванням 96 год = 4 доби)
+//  2) пробій: закриття за каналом на ≥ minBrk×ATR, тіло свічки ≥ minBody×ATR, обсяг > volMult × середній
+//  3) лише за трендом: учорашнє денне закриття вище/нижче EMA50 денних
+//  4) стоп 2×ATR(24); після +1R стоп у беззбиток; вихід через 120 год
+//  5) зона обсягу: профіль за 30 днів; пробій у «стару зону» (попереду був обсяг) — повний розмір,
+//     у «порожнечу» (за межі місячного діапазону) — половина (research_zone_filter.py)
+//  6) лише свічки 07–21 UTC (Європа + США) — research_btc2.py, профіль BTC
+// Самонавчання бота (щомісячний підбір N/обсягу/фільтра) тут не відтворюється — налаштування вводяться вручну.
+// Не порада. Торгувати лише з ризиком, який не шкода втратити.
+indicator("SunBlock Algo", overlay=true, max_labels_count=300, max_lines_count=300, max_bars_back=1000)
+
+N        = input.int(96, "Канал, свічок")
+volMult  = input.float(3.0, "Обсяг × середній")
+minBody  = input.float(2.05, "Тіло свічки ≥ ATR×")
+minBrk   = input.float(1.02, "Закриття за каналом ≥ ATR×")
+stopATR  = input.float(2.0, "Стоп, ATR×")
+zoneBars = input.int(720, "Зона обсягу, свічок (720 = 30 днів на 1h)")
+bins     = input.int(48, "Рівнів у профілі", minval=12, maxval=100)
+useSess  = input.bool(true, "Лише сесія великих гравців (UTC)")
+sessFrom = input.int(7, "Сесія з, год UTC", minval=0, maxval=23)
+sessTo   = input.int(21, "Сесія до, год UTC", minval=1, maxval=24)
+
+a     = ta.atr(24)
+hi    = ta.highest(high, N)[1]
+lo    = ta.lowest(low, N)[1]
+vavg  = ta.sma(volume, N)[1]
+trend = request.security(syminfo.tickerid, "D", close[1] > ta.ema(close, 50)[1] ? 1 : -1, lookahead=barmerge.lookahead_on)
+
+body   = math.abs(close - open)
+hUTC   = hour(time, "UTC")
+inSess = not useSess or (hUTC >= sessFrom and hUTC < sessTo)
+strong = volume > volMult * vavg and body >= minBody * a and inSess
+longS  = strong and trend > 0 and close > hi + minBrk * a
+shortS = strong and trend < 0 and close < lo - minBrk * a
+
+// частка обсягу 30-денного профілю в смузі [ціна, ціна ± 4 ATR] у бік угоди
+zlo = ta.lowest(low, zoneBars)[1]
+zhi = ta.highest(high, zoneBars)[1]
+
+volumeAhead(side, pLo, pHi) =>
+    share = 0.0
+    if pHi > pLo and bar_index > zoneBars
+        prof = array.new_float(bins, 0.0)
+        for k = 1 to zoneBars
+            idx = math.min(bins - 1, math.max(0, int((close[k] - pLo) / (pHi - pLo) * bins)))
+            array.set(prof, idx, array.get(prof, idx) + volume[k])
+        lo4 = side > 0 ? close : close - 4 * a
+        hi4 = side > 0 ? close + 4 * a : close
+        tot = array.sum(prof)
+        s = 0.0
+        for j = 0 to bins - 1
+            mid = pLo + (j + 0.5) * (pHi - pLo) / bins
+            if mid >= lo4 and mid <= hi4
+                s += array.get(prof, j)
+        share := tot > 0 ? s / tot : 0.0
+    share
+
+plot(hi, "Верх каналу", color.new(color.teal, 40), 1, plot.style_stepline)
+plot(lo, "Низ каналу", color.new(color.red, 40), 1, plot.style_stepline)
+
+if longS or shortS
+    side = longS ? 1 : -1
+    ahead = volumeAhead(side, zlo, zhi)
+    inZone = ahead > 0
+    stopLvl = close - side * stopATR * a
+    zoneTxt = inZone ? "\nстара зона: 100%" : "\nпорожнеча: 50%"
+    txt = (side > 0 ? "ЛОНГ" : "ШОРТ") + "\nстоп " + str.tostring(stopLvl, format.mintick) + zoneTxt
+    baseCol = side > 0 ? color.green : color.red
+    labCol = inZone ? baseCol : color.new(baseCol, 50)
+    labStyle = side > 0 ? label.style_label_up : label.style_label_down
+    label.new(bar_index, side > 0 ? low : high, txt, style=labStyle, color=labCol, textcolor=color.white, size=size.small)
+    line.new(bar_index, stopLvl, bar_index + 24, stopLvl, color=color.orange, style=line.style_dashed)
+
+alertcondition(longS, "SunBlock: лонг", "Пробій угору з обсягом за трендом")
+alertcondition(shortS, "SunBlock: шорт", "Пробій униз з обсягом за трендом")

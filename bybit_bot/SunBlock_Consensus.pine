@@ -1,0 +1,76 @@
+//@version=5
+// SunBlock Consensus — 24 безкоштовні індикатори голосують за напрямок (−1/0/+1), лінія = середнє голосів.
+// Сигнал: перетин +поріг (лонг) або −поріг (шорт). Перевірено на 4h (indicators.py, research_consensus.py):
+// поріг 0.6–0.7, стоп 2×ATR, трейл 3×ATR — плюс у 2023–26 на BTC/ETH/SOL і XRP/DOGE/LINK/ADA/AVAX,
+// але МІНУС на LTC/DOT/BCH у 2025–26. Не порада; торгувати лише з ризиком, який не шкода втратити.
+indicator("SunBlock Consensus", overlay=false, precision=2)
+thr = input.float(0.7, "Поріг сигналу", minval=0.1, maxval=1.0, step=0.05)
+
+sgn(x) => x > 0 ? 1.0 : x < 0 ? -1.0 : 0.0
+wmaf(src, n) => ta.wma(src, n)
+
+// --- тренд
+v1 = sgn(ta.ema(close, 9) - ta.ema(close, 21))
+v2 = sgn(ta.ema(close, 50) - ta.ema(close, 200))
+v3 = sgn(close - ta.ema(close, 200))
+hull = wmaf(2 * wmaf(close, 27) - wmaf(close, 55), 7)
+v4 = sgn(hull - hull[1])
+[macdL, sigL, _] = ta.macd(close, 12, 26, 9)
+v5 = sgn(macdL - sigL)
+[_, stDir] = ta.supertrend(3, 10)
+v6 = stDir < 0 ? 1.0 : -1.0
+sar = ta.sar(0.02, 0.02, 0.2)
+v7 = close > sar ? 1.0 : -1.0
+tenkan = (ta.highest(high, 9) + ta.lowest(low, 9)) / 2
+kijun = (ta.highest(high, 26) + ta.lowest(low, 26)) / 2
+spanA = ((tenkan + kijun) / 2)[26]
+spanB = ((ta.highest(high, 52) + ta.lowest(low, 52)) / 2)[26]
+v8 = close > math.max(spanA, spanB) ? 1.0 : close < math.min(spanA, spanB) ? -1.0 : 0.0
+[diP, diM, adx] = ta.dmi(14, 14)
+v9 = adx > 20 ? sgn(diP - diM) : 0.0
+aUp = 100 * (ta.highestbars(high, 26) + 25) / 25
+aDn = 100 * (ta.lowestbars(low, 26) + 25) / 25
+v10 = sgn(aUp - aDn)
+v11 = close >= ta.highest(high, 20) ? 1.0 : close <= ta.lowest(low, 20) ? -1.0 : 0.0
+kcM = ta.ema(close, 20)
+v12 = close > kcM + 2 * ta.atr(10) ? 1.0 : close < kcM - 2 * ta.atr(10) ? -1.0 : 0.0
+// --- осцилятори
+rsi = ta.rsi(close, 14)
+v13 = sgn(rsi - 50)
+v14 = rsi > 70 ? -1.0 : rsi < 30 ? 1.0 : 0.0
+k = ta.stoch(close, high, low, 14)
+d = ta.sma(k, 3)
+v15 = k > d and d < 20 ? 1.0 : k < d and d > 80 ? -1.0 : 0.0
+cci = ta.cci(hlc3, 20)
+v16 = cci > 100 ? 1.0 : cci < -100 ? -1.0 : 0.0
+wr = ta.wpr(14)
+v17 = wr > -20 ? 1.0 : wr < -80 ? -1.0 : 0.0
+v18 = sgn(close - close[10])
+bbM = ta.sma(close, 20)
+bbS = ta.stdev(close, 20)
+v19 = close > bbM + 2 * bbS ? 1.0 : close < bbM - 2 * bbS ? -1.0 : 0.0
+sqOn = (bbM + 2 * bbS < kcM + 1.5 * ta.atr(20)) and (bbM - 2 * bbS > kcM - 1.5 * ta.atr(20))
+mom = close - ((ta.highest(high, 20) + ta.lowest(low, 20)) / 2 + ta.sma(close, 20)) / 2
+v20 = sqOn ? 0.0 : sgn(mom)
+// --- обсяг
+obv = ta.obv
+v21 = sgn(obv - ta.ema(obv, 20))
+mfm = high != low ? ((close - low) - (high - close)) / (high - low) : 0.0
+v22 = sgn(math.sum(mfm * volume, 20) / math.sum(volume, 20))
+mfi = ta.mfi(hlc3, 14)
+v23 = mfi > 80 ? -1.0 : mfi < 20 ? 1.0 : 0.0
+v24 = sgn(close - ta.vwap(hlc3))
+
+score = (v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24) / 24
+
+col = score > thr ? color.lime : score < -thr ? color.red : color.gray
+plot(score, "Consensus", col, 2, plot.style_columns)
+hline(thr, "Лонг", color.green, hline.style_dashed)
+hline(-thr, "Шорт", color.red, hline.style_dashed)
+hline(0, "0", color.silver)
+longSig = ta.crossover(score, thr)
+shortSig = ta.crossunder(score, -thr)
+plotshape(longSig, "Лонг", shape.triangleup, location.bottom, color.lime, size=size.small)
+plotshape(shortSig, "Шорт", shape.triangledown, location.top, color.red, size=size.small)
+alertcondition(longSig, "SunBlock: лонг", "Consensus перетнув поріг угору")
+alertcondition(shortSig, "SunBlock: шорт", "Consensus перетнув поріг униз")
