@@ -8,10 +8,14 @@ import pandas as pd
 import intraday as it
 from grow_max import SPECS
 
-SETS = {"ADA+AVAX+LTC": ["ADAUSDT", "AVAXUSDT", "LTCUSDT"], "DOT+BCH+ADA": ["DOTUSDT", "BCHUSDT", "ADAUSDT"],
+SETS = {"BTC": ["BTCUSDT"], "BTC+ETH": ["BTCUSDT", "ETHUSDT"],
+        "ADA+AVAX+LTC": ["ADAUSDT", "AVAXUSDT", "LTCUSDT"], "DOT+BCH+ADA": ["DOTUSDT", "BCHUSDT", "ADAUSDT"],
         "6 монет": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "LINKUSDT"],
         "BTC+ETH+SOL": ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "XRP+DOGE+LINK": ["XRPUSDT", "DOGEUSDT", "LINKUSDT"]}
-VARS = {"зп: скіл (2 збитки→24г, тиж 5%, міс 8%)": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}),
+CBK = {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}
+VARS = {"бот зараз (зона+зп)": (0.12, CBK),
+        "бот + сесія 07–21 UTC": (0.12, {**CBK, "sess_from": 7, "sess_to": 21}),
+        "зп: скіл (2 збитки→24г, тиж 5%, міс 8%)": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 24, "cb_week": 0.05, "cb_month": 0.08}),
         "зп: 2 збитки→72г": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 2, "cb_cool_h": 72}),
         "зп: 3 збитки→тиждень": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_streak": 3, "cb_cool_h": 168}),
         "зп: тиждень −18%": (0.12, {"zone_days": 30, "zone_out_mult": 0.5, "cb_week": 0.18}),
@@ -63,7 +67,7 @@ if __name__ == "__main__":
     which = sys.argv[1:] or list(SETS)
     def ok(s, v):
         if s == "6 монет": return True
-        return v.startswith("зп:")
+        return v in ("бот зараз (зона+зп)", "бот + сесія 07–21 UTC")
     jobs = [(st, s, v) for st in ("2024-01-01", "2025-01-01") for s in which for v in VARS if ok(s, v)]
     with ProcessPoolExecutor(4) as pool:
         res = list(pool.map(run, jobs))

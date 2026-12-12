@@ -80,7 +80,8 @@ class Bot:
                  learn_months: int = 0, cons_thr: float = 0.7, cons_stop: float = 2.0, cons_trail: float = 3.0,
                  cons_bars: int = 30, zone_days: int = 0, zone_out_mult: float = 0.5,
                  news=None, news_against_mult: float = 0.5,
-                 cb_streak: int = 0, cb_cool_h: float = 24.0, cb_week: float = 0.0, cb_month: float = 0.0):
+                 cb_streak: int = 0, cb_cool_h: float = 24.0, cb_week: float = 0.0, cb_month: float = 0.0,
+                 sess_from: int = 0, sess_to: int = 24):
         self.c = client
         self.symbols = list(symbols)
         self.p = params
@@ -114,6 +115,8 @@ class Bot:
         # втрата cb_week (частка) від капіталу на початок тижня / cb_month — від початку місяця → без нових угод до
         # наступного тижня / місяця. 0 = вимк. Результат угоди — зміна капіталу від входу до закриття (наближено).
         self.cb_streak, self.cb_cool_h, self.cb_week, self.cb_month = cb_streak, cb_cool_h, cb_week, cb_month
+        # сесія великих гравців (research_btc2.py): пробої лише зі свічок, що відкрились у [sess_from, sess_to) UTC
+        self.sess_from, self.sess_to = sess_from, sess_to
         self.cons_thr, self.cons_stop, self.cons_trail, self.cons_bars = cons_thr, cons_stop, cons_trail, cons_bars
         self.vol_be_r = vol_be_r   # стоп у беззбиток, коли угода дала +vol_be_r R (research_exits_h.py)
         self.margin_pct = margin_pct          # частка доступного балансу як маржа угоди
@@ -324,6 +327,8 @@ class Bot:
             return self._act("skip_weak", symbol=sym, side=sig, mode="volume")
         if self.state.get("halted"):
             return self._act("skip_halted", symbol=sym, side=sig)
+        if not (self.sess_from <= bar.hour < self.sess_to):
+            return self._act("skip_session", symbol=sym, side=sig, hour=bar.hour, mode="volume")
         why = self._cb_block()
         if why:
             return self._act("skip_cb", symbol=sym, side=sig, rule=why)
@@ -775,7 +780,8 @@ def main():
               cb_streak=int(os.environ.get("BOT_CB_STREAK", "2")),                 # зп: правила скілу drawdown-circuit-breaker
               cb_cool_h=float(os.environ.get("BOT_CB_COOL_H", "24")),
               cb_week=float(os.environ.get("BOT_CB_WEEK_PCT", "5")) / 100,
-              cb_month=float(os.environ.get("BOT_CB_MONTH_PCT", "8")) / 100)
+              cb_month=float(os.environ.get("BOT_CB_MONTH_PCT", "8")) / 100,
+              sess_from=int(os.environ.get("BOT_SESSION_FROM", "0")), sess_to=int(os.environ.get("BOT_SESSION_TO", "24")))
     if bot.guards:
         log.info("Охоронці: %s (у тестах на правилах Bybit жоден не покращив результат — див. README)",
                  ", ".join(g.name for g in bot.guards))
